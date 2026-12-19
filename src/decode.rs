@@ -1,0 +1,340 @@
+//! 低内存图片解码：
+//! - JPEG 走 zune-jpeg 的 reduced-IDCT（按目标尺寸直接缩放解码，避免分配整张原图的像素缓冲）
+//! - 其它格式走 image 通用解码，超大图解码后缩到显示上限
+//! - 统一输出 RGBA8 原始字节，供 egui 纹理零拷贝使用
+
+use image::imageops::FilterType;
+use image::ImageReader;
+use std::path::Path;
+use zune_core::bytestream::ZCursor;
+use zune_core::colorspace::ColorSpace;
+use zune_core::options::{DecoderOptions, JpegScale};
+use zune_jpeg::JpegDecoder;
+
+/// 主图纹理最长边上限（像素）。超过则缩放解码，避免几千万像素的纹理常驻内存
+pub const MAX_DISPLAY_SIDE: u32 = 2048;
+/// 缩略图解码时的目标最长边（2× 缩略图尺寸，保证二次缩放质量）
+const THUMB_DECODE_SIDE: u32 = 512;
+/// 缩略图最终尺寸
+pub const THUMB_SIZE: u32 = 256;
+
+/// 按输出从小到大的缩放档位
+const SCALES: &[JpegScale] = &[
+    JpegScale::Eighth,
+    JpegScale::Quarter,
+    JpegScale::ThreeEighths,
+    JpegScale::Half,
+    JpegScale::FiveEighths,
+    JpegScale::ThreeQuarters,
+    JpegScale::SevenEighths,
+];
+
+/// 选出能把最长边压到 >= cap 的最小缩放档位（即最省内存且仍不低于目标尺寸）
+fn pick_scale(max_side: u32, cap: u32) -> Option<JpegScale> {
+    if max_side <= cap {
+        return None;
+    }
+    for &s in SCALES {
+        let out = (max_side as u64 * s.numerator() as u64).div_ceil(s.denominator() as u64);
+        if out >= cap as u64 {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// 读取文件头判断是否为 JPEG（SOI + 标记 0xFF）
+fn is_jpeg_file(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 3];
+    match std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)) {
+        Ok(()) => head == [0xFF, 0xD8, 0xFF],
+        Err(_) => false,
+    }
+}
+
+/// 用 zune-jpeg 解码 JPEG 为 RGBA（alpha=255）；按 cap 选择 reduced-IDCT 档位
+/// 返回 (输出宽, 输出高, 原始宽, 原始高, RGBA 像素)
+fn decode_jpeg_rgba(bytes: &[u8], cap: u32) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
+    let opts = DecoderOptions::default()
+        .set_strict_mode(false)
+        .set_max_width(usize::MAX)
+        .set_max_height(usize::MAX)
+        .jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut dec = JpegDecoder::new_with_options(ZCursor::new(bytes), opts);
+    dec.decode_headers()
+        .map_err(|e| format!("JPEG 头解析失败: {e}"))?;
+    let (w, h) = dec.dimensions().ok_or_else(|| "JPEG 尺寸未知".to_string())?;
+    let max_side = w.max(h) as u32;
+    if let Some(scale) = pick_scale(max_side, cap) {
+        let o = dec.options().jpeg_set_scale(scale);
+        dec.set_options(o);
+    }
+    let pixels = dec.decode().map_err(|e| format!("JPEG 解码失败: {e}"))?;
+    let (ow, oh) = dec
+        .output_dimensions()
+        .ok_or_else(|| "JPEG 输出尺寸未知".to_string())?;
+    Ok((ow as u32, oh as u32, w as u32, h as u32, pixels))
+}
+
+/// 主图解码：返回 (纹理宽, 纹理高, 原始宽, 原始高, RGBA 字节)。EXIF 方向在此统一应用
+pub fn decode_for_display(
+    path: &Path,
+    orientation: u32,
+) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
+    if is_jpeg_file(path) {
+        if let Ok(bytes) = std::fs::read(path) {
+            if let Ok((w, h, ow, oh, mut px)) = decode_jpeg_rgba(&bytes, MAX_DISPLAY_SIDE) {
+                let (tw, th) = apply_orientation_rgba(w, h, &mut px, orientation);
+                // 原始尺寸同样按方向交换宽高
+                let (ow, oh) = if orientation >= 5 && orientation <= 8 {
+                    (oh, ow)
+                } else {
+                    (ow, oh)
+                };
+                return Ok((tw, th, ow, oh, px));
+            }
+            // JPEG 快速路径失败（少见的色彩空间等）→ 回退到通用解码
+        }
+    }
+
+    let img = ImageReader::open(path)
+        .map_err(|e| format!("无法打开: {e}"))?
+        .with_guessed_format()
+        .map_err(|e| format!("无法识别格式: {e}"))?
+        .decode()
+        .map_err(|e| format!("解码失败: {e}"))?;
+    let (ow, oh) = (img.width(), img.height());
+    let mut img = apply_orientation_dyn(img, orientation);
+    let (ow, oh) = if orientation >= 5 && orientation <= 8 {
+        (oh, ow)
+    } else {
+        (ow, oh)
+    };
+    if img.width().max(img.height()) > MAX_DISPLAY_SIDE {
+        img = img.resize(MAX_DISPLAY_SIDE, MAX_DISPLAY_SIDE, FilterType::Triangle);
+    }
+    let rgba = img.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    Ok((w, h, ow, oh, rgba.into_raw()))
+}
+
+/// 缩略图解码：返回不超过 THUMB_SIZE 的 RGBA 像素
+pub fn decode_thumbnail_rgba(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    if is_jpeg_file(path) {
+        if let Ok(bytes) = std::fs::read(path) {
+            if let Ok((w, h, _ow, _oh, px)) = decode_jpeg_rgba(&bytes, THUMB_DECODE_SIDE) {
+                if w.max(h) <= THUMB_SIZE {
+                    return Some((w, h, px));
+                }
+                let img = image::RgbaImage::from_raw(w, h, px)?;
+                let thumb = image::DynamicImage::ImageRgba8(img).thumbnail(THUMB_SIZE, THUMB_SIZE);
+                let rgba = thumb.into_rgba8();
+                let (tw, th) = rgba.dimensions();
+                return Some((tw, th, rgba.into_raw()));
+            }
+        }
+    }
+
+    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let img = reader.decode().ok()?;
+    let thumb = img.thumbnail(THUMB_SIZE, THUMB_SIZE);
+    let rgba = thumb.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some((w, h, rgba.into_raw()))
+}
+
+// ── 方向变换（直接操作 RGBA 原始字节，避免 DynamicImage 额外拷贝） ──
+
+fn apply_orientation_rgba(w: u32, h: u32, data: &mut Vec<u8>, orientation: u32) -> (u32, u32) {
+    let (mut w, mut h) = (w as usize, h as usize);
+    match orientation {
+        2 => flip_h(w, h, data),
+        3 => rotate180(w, h, data),
+        4 => flip_v(w, h, data),
+        5 => {
+            let (nw, nh) = rotate90(w, h, data);
+            w = nw;
+            h = nh;
+            flip_v(w, h, data);
+        }
+        6 => {
+            let (nw, nh) = rotate90(w, h, data);
+            w = nw;
+            h = nh;
+        }
+        7 => {
+            let (nw, nh) = rotate270(w, h, data);
+            w = nw;
+            h = nh;
+            flip_v(w, h, data);
+        }
+        8 => {
+            let (nw, nh) = rotate270(w, h, data);
+            w = nw;
+            h = nh;
+        }
+        _ => {}
+    }
+    (w as u32, h as u32)
+}
+
+fn flip_h(w: usize, h: usize, data: &mut Vec<u8>) {
+    let row = w * 4;
+    for y in 0..h {
+        let start = y * row;
+        let line = &mut data[start..start + row];
+        for x in 0..w / 2 {
+            let a = x * 4;
+            let b = (w - 1 - x) * 4;
+            for k in 0..4 {
+                line.swap(a + k, b + k);
+            }
+        }
+    }
+}
+
+fn flip_v(w: usize, h: usize, data: &mut Vec<u8>) {
+    let row = w * 4;
+    for y in 0..h / 2 {
+        let a = y * row;
+        let b = (h - 1 - y) * row;
+        for k in 0..row {
+            data.swap(a + k, b + k);
+        }
+    }
+}
+
+fn rotate180(w: usize, h: usize, data: &mut Vec<u8>) {
+    let n = w * h;
+    for i in 0..n / 2 {
+        let a = i * 4;
+        let b = (n - 1 - i) * 4;
+        for k in 0..4 {
+            data.swap(a + k, b + k);
+        }
+    }
+}
+
+/// 顺时针 90°，返回新 (宽, 高)
+fn rotate90(w: usize, h: usize, data: &mut Vec<u8>) -> (usize, usize) {
+    let mut out = vec![0u8; data.len()];
+    let (nw, nh) = (h, w);
+    for y in 0..h {
+        for x in 0..w {
+            let s = (y * w + x) * 4;
+            let d = ((x * nw) + (h - 1 - y)) * 4;
+            out[d..d + 4].copy_from_slice(&data[s..s + 4]);
+        }
+    }
+    *data = out;
+    (nw, nh)
+}
+
+/// 顺时针 270°（逆时针 90°），返回新 (宽, 高)
+fn rotate270(w: usize, h: usize, data: &mut Vec<u8>) -> (usize, usize) {
+    let mut out = vec![0u8; data.len()];
+    let (nw, nh) = (h, w);
+    for y in 0..h {
+        for x in 0..w {
+            let s = (y * w + x) * 4;
+            let d = ((w - 1 - x) * nw + y) * 4;
+            out[d..d + 4].copy_from_slice(&data[s..s + 4]);
+        }
+    }
+    *data = out;
+    (nw, nh)
+}
+
+fn apply_orientation_dyn(img: image::DynamicImage, orientation: u32) -> image::DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().flipv(),
+        6 => img.rotate90(),
+        7 => img.rotate270().flipv(),
+        8 => img.rotate270(),
+        _ => img,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn big_jpeg() -> Option<PathBuf> {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".workbuddy/bigtest/img102.jpg");
+        if p.is_file() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn pick_scale_never_undershoots_cap() {
+        // 6400 → 目标 2048：Half(3200) 仍超、Quarter(1600) 太小 → ThreeEighths(2400)
+        assert_eq!(pick_scale(6400, 2048), Some(JpegScale::ThreeEighths));
+        assert_eq!(pick_scale(2048, 2048), None);
+        assert_eq!(pick_scale(1024, 2048), None);
+        assert_eq!(pick_scale(3840, 2048), Some(JpegScale::FiveEighths));
+    }
+
+    #[test]
+    fn jpeg_reduced_decode_respects_cap_and_is_valid_rgba() {
+        let Some(p) = big_jpeg() else { return };
+        let (w, h, ow, oh, px) = decode_for_display(&p, 1).expect("decode big jpeg");
+        assert!(w.max(h) <= MAX_DISPLAY_SIDE * 2, "too large: {w}x{h}");
+        assert!(w.max(h) >= MAX_DISPLAY_SIDE, "too small: {w}x{h}");
+        assert_eq!((ow, oh), (6400, 4000), "original dims preserved");
+        assert_eq!(px.len(), (w * h * 4) as usize);
+        assert!(
+            px.chunks_exact(4).all(|c| c[3] == 255),
+            "alpha must be opaque"
+        );
+    }
+
+    #[test]
+    fn thumbnail_decode_is_small() {
+        let Some(p) = big_jpeg() else { return };
+        let (w, h, px) = decode_thumbnail_rgba(&p).expect("thumb");
+        assert!(w <= 256 && h <= 256, "thumb too large: {w}x{h}");
+        assert_eq!(px.len(), (w * h * 4) as usize);
+    }
+
+    #[test]
+    fn orientation_6_swaps_dimensions() {
+        // 2x1 图，两个像素不同：A B
+        let mut px = vec![
+            10, 20, 30, 255, // (0,0) = A
+            40, 50, 60, 255, // (1,0) = B
+        ];
+        let (w, h) = apply_orientation_rgba(2, 1, &mut px, 6);
+        assert_eq!((w, h), (1, 2));
+        // 顺时针 90°：[A B] → 竖排 [A; B]
+        assert_eq!(&px[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&px[4..8], &[40, 50, 60, 255]);
+    }
+
+    #[test]
+    fn orientation_2_3_4() {
+        let base = vec![1, 1, 1, 255, 2, 2, 2, 255, 3, 3, 3, 255, 4, 4, 4, 255];
+        // 2x2 rotate180 → 4,3,2,1
+        let mut a = base.clone();
+        apply_orientation_rgba(2, 2, &mut a, 3);
+        assert_eq!(a[0], 4);
+        assert_eq!(a[12], 1);
+        // 2x2 flip_h → 2,1,4,3
+        let mut b = base.clone();
+        apply_orientation_rgba(2, 2, &mut b, 2);
+        assert_eq!(b[0], 2);
+        assert_eq!(b[4], 1);
+        // 2x2 flip_v → 3,4,1,2
+        let mut c = base.clone();
+        apply_orientation_rgba(2, 2, &mut c, 4);
+        assert_eq!(c[0], 3);
+        assert_eq!(c[8], 1);
+    }
+}
