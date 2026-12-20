@@ -64,7 +64,9 @@ fn decode_jpeg_rgba(bytes: &[u8], cap: u32) -> Result<(u32, u32, u32, u32, Vec<u
     let mut dec = JpegDecoder::new_with_options(ZCursor::new(bytes), opts);
     dec.decode_headers()
         .map_err(|e| format!("JPEG 头解析失败: {e}"))?;
-    let (w, h) = dec.dimensions().ok_or_else(|| "JPEG 尺寸未知".to_string())?;
+    let (w, h) = dec
+        .dimensions()
+        .ok_or_else(|| "JPEG 尺寸未知".to_string())?;
     let max_side = w.max(h) as u32;
     if let Some(scale) = pick_scale(max_side, cap) {
         let o = dec.options().jpeg_set_scale(scale);
@@ -121,9 +123,22 @@ pub fn decode_for_display(
 
 /// 缩略图解码：返回不超过 THUMB_SIZE 的 RGBA 像素
 pub fn decode_thumbnail_rgba(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let orientation = std::fs::File::open(path)
+        .ok()
+        .and_then(|file| {
+            exif::Reader::new()
+                .read_from_container(&mut std::io::BufReader::new(file))
+                .ok()
+        })
+        .and_then(|exif| {
+            exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+                .and_then(|field| field.value.get_uint(0))
+        })
+        .unwrap_or(1);
     if is_jpeg_file(path) {
         if let Ok(bytes) = std::fs::read(path) {
-            if let Ok((w, h, _ow, _oh, px)) = decode_jpeg_rgba(&bytes, THUMB_DECODE_SIDE) {
+            if let Ok((w, h, _ow, _oh, mut px)) = decode_jpeg_rgba(&bytes, THUMB_DECODE_SIDE) {
+                let (w, h) = apply_orientation_rgba(w, h, &mut px, orientation);
                 if w.max(h) <= THUMB_SIZE {
                     return Some((w, h, px));
                 }
@@ -137,7 +152,7 @@ pub fn decode_thumbnail_rgba(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
     }
 
     let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
-    let img = reader.decode().ok()?;
+    let img = apply_orientation_dyn(reader.decode().ok()?, orientation);
     let thumb = img.thumbnail(THUMB_SIZE, THUMB_SIZE);
     let rgba = thumb.into_rgba8();
     let (w, h) = rgba.dimensions();

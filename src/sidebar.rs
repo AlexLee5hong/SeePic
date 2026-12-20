@@ -2,27 +2,116 @@ use egui::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// 目录树状态（按路径字符串索引）
+const ROW_H: f32 = 22.0;
+const INDENT: f32 = 16.0;
+
+/// Windows 资源管理器风格的目录树状态。
 #[derive(Default)]
 pub struct SidebarState {
-    /// 已展开的目录
+    /// 已展开的目录（按路径字符串索引）
     expanded: HashMap<String, bool>,
-    /// 已加载过子目录的目录（避免重复扫描磁盘）
+    /// 已扫描过子目录的目录，避免每帧重复读盘
     loaded: HashMap<String, Vec<PathBuf>>,
+    /// 树根节点（Windows 各盘符 / Unix 根目录）
+    roots: Vec<PathBuf>,
+    /// 上一次定位的目录，用于只在切换目录时重建展开状态
+    last_path: Option<String>,
+    /// 切换目录后，把当前目录滚动到可见区域
+    scroll_pending: bool,
 }
 
 impl SidebarState {
-    fn ensure_loaded(&mut self, dir: &Path) {
-        let key = dir.to_string_lossy().to_string();
-        if !self.loaded.contains_key(&key) {
-            let mut children = list_subdirs(dir);
-            children.sort_by(|a, b| {
-                a.file_name()
-                    .unwrap_or_default()
-                    .cmp(b.file_name().unwrap_or_default())
-            });
-            self.loaded.insert(key, children);
+    /// 目录变化时：刷新子节点缓存、展开从根到当前目录的路径、请求滚动定位。
+    fn reveal(&mut self, current: &Path) {
+        // 必须先初始化全部盘符，否则下面会把当前盘符当成唯一根节点
+        self.ensure_roots();
+        let key = path_key(current);
+        if self.last_path.as_deref() == Some(key.as_str()) {
+            return;
         }
+        self.last_path = Some(key);
+        self.loaded.clear();
+        self.scroll_pending = true;
+
+        // Windows 资源管理器行为：自动展开祖先节点以露出当前目录
+        for ancestor in current.ancestors() {
+            self.expanded.insert(path_key(ancestor), true);
+        }
+
+        // 兼容盘符之外的路径（如 UNC 网络路径），按需补一个根节点
+        let root = root_of(current);
+        if !self.roots.iter().any(|r| same_path(r, &root)) {
+            self.roots.push(root);
+        }
+    }
+
+    fn ensure_roots(&mut self) {
+        if self.roots.is_empty() {
+            self.roots = detect_roots();
+        }
+    }
+
+    fn roots(&mut self) -> Vec<PathBuf> {
+        self.ensure_roots();
+        self.roots.clone()
+    }
+
+    fn ensure_loaded(&mut self, dir: &Path) {
+        let key = path_key(dir);
+        self.loaded.entry(key).or_insert_with(|| list_subdirs(dir));
+    }
+}
+
+fn path_key(p: &Path) -> String {
+    p.to_string_lossy()
+        .trim_end_matches(|c| c == '\\' || c == '/')
+        .to_string()
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    path_key(a) == path_key(b)
+}
+
+fn root_of(path: &Path) -> PathBuf {
+    path.ancestors().last().unwrap_or(path).to_path_buf()
+}
+
+/// 返回 Windows 驱动器类型：2=可移动, 3=本地固定, 4=网络映射, 5=光驱。
+#[cfg(windows)]
+fn drive_type(path: &Path) -> u32 {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe { GetDriveTypeW(wide.as_ptr()) }
+}
+
+#[cfg(windows)]
+fn is_local_drive(path: &Path) -> bool {
+    matches!(drive_type(path), 2 | 3) // REMOVABLE | FIXED
+}
+
+fn detect_roots() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut roots: Vec<PathBuf> = ('A'..='Z')
+            .map(|c| PathBuf::from(format!("{}:\\", c)))
+            .filter(|p| p.exists() && is_local_drive(p))
+            .collect();
+        if roots.is_empty() {
+            roots.push(PathBuf::from("C:\\"));
+        }
+        roots
+    }
+    #[cfg(not(windows))]
+    {
+        vec![PathBuf::from("/")]
     }
 }
 
@@ -42,129 +131,177 @@ fn list_subdirs(dir: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// 渲染左侧目录树：顶部为当前路径 + 上级按钮，下方为当前目录的子目录树
-/// 返回被点击要打开的目录
-pub fn render(ui: &mut Ui, state: &mut SidebarState, current: &Path) -> Option<PathBuf> {
-    let mut opened: Option<PathBuf> = None;
-
-    // ── 顶部导航：上级按钮 ──
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.add_space(4.0);
-        match current.parent() {
-            Some(parent) => {
-                if ui.small_button("⬆ 上级").clicked() {
-                    opened = Some(parent.to_path_buf());
+/// 顶部「快速访问」：主目录 / 桌面 / 下载 / 图片。
+fn quick_access() -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(dirs) = directories::UserDirs::new() {
+        let mut add = |label: &str, p: Option<&Path>| {
+            if let Some(p) = p {
+                if p.is_dir() && !out.iter().any(|(_, q)| q == p) {
+                    out.push((label.to_string(), p.to_path_buf()));
                 }
             }
-            None => {
-                ui.add_enabled(false, egui::Button::new("⬆ 上级"));
-            }
-        }
-    });
+        };
+        add("主目录", Some(dirs.home_dir()));
+        add("桌面", dirs.desktop_dir());
+        add("下载", dirs.download_dir());
+        add("图片", dirs.picture_dir());
+    }
+    out
+}
 
-    // 当前路径（灰色小字，过长截断）
-    ui.add_space(2.0);
+fn section_title(ui: &mut Ui, text: &str) {
+    ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.add_space(6.0);
-        ui.add(
-            Label::new(
-                RichText::new(current.to_string_lossy().to_string())
-                    .small()
-                    .color(Color32::from_gray(150)),
-            )
-            .truncate(),
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(text)
+                .small()
+                .strong()
+                .color(Color32::from_gray(150)),
         );
     });
     ui.add_space(2.0);
+}
+
+/// 渲染左侧目录树：快速访问 + 此电脑（完整层级树）。
+/// 返回被点击要打开的目录。
+pub fn render(ui: &mut Ui, state: &mut SidebarState, current: &Path) -> Option<PathBuf> {
+    state.reveal(current);
+    let mut opened: Option<PathBuf> = None;
+
+    section_title(ui, "快速访问");
+    for (label, path) in quick_access() {
+        render_quick_row(ui, &label, &path, current, &mut opened);
+    }
+
+    section_title(ui, "此电脑");
     ui.separator();
 
-    // ── 子目录树 ──
+    let roots = state.roots();
+    // 正常树顺序：根节点行紧接自己的子树。当前盘符排最后，
+    // 这样其他盘符（如 D:）不会被当前盘符长长的子树挤到看不见。
+    let current_root = root_of(current);
+    let mut ordered: Vec<PathBuf> = roots
+        .iter()
+        .filter(|r| !same_path(r, &current_root))
+        .cloned()
+        .collect();
+    ordered.push(current_root);
+
     ScrollArea::vertical()
-        .id_salt("dir_tree")
+        .id_salt("dir_tree_win")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            state.ensure_loaded(current);
-            let key = current.to_string_lossy().to_string();
-            let children = state.loaded.get(&key).cloned().unwrap_or_default();
-            if children.is_empty() {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("（无子目录）").small().color(Color32::GRAY));
-                });
-            } else {
-                for child in children {
-                    render_node(ui, state, &child, 0, &mut opened);
-                }
+            for root in &ordered {
+                render_node(ui, state, root, 0, current, &mut opened);
             }
         });
 
+    // 定位请求只生效一次，之后允许用户自由滚动
+    state.scroll_pending = false;
     opened
 }
 
-/// 渲染一个目录节点（22px 行，可展开/点击进入）
+fn render_quick_row(
+    ui: &mut Ui,
+    label: &str,
+    path: &Path,
+    current: &Path,
+    opened: &mut Option<PathBuf>,
+) {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+    let selected = same_path(path, current);
+    paint_row_bg(ui, rect, response.hovered(), selected);
+
+    let x = rect.min.x + 12.0;
+    draw_folder_icon(ui.painter(), pos2(x + 6.0, rect.center().y), false);
+    ui.painter().text(
+        pos2(x + 22.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        text_color(selected, response.hovered()),
+    );
+
+    if response.clicked() {
+        *opened = Some(path.to_path_buf());
+    }
+}
+
+/// 渲染一个树节点（本体行 + 递归子树）。
 fn render_node(
     ui: &mut Ui,
     state: &mut SidebarState,
     dir: &Path,
     depth: u32,
+    current: &Path,
     opened: &mut Option<PathBuf>,
 ) {
-    let key = dir.to_string_lossy().to_string();
-    let dir_name = dir
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| key.clone());
+    let (children, is_expanded) = render_tree_row(ui, state, dir, depth, current, opened);
+    if is_expanded {
+        for child in children {
+            render_node(ui, state, &child, depth + 1, current, opened);
+        }
+    }
+}
+
+/// 只渲染节点本体行（22px，箭头展开/收起，名称进入目录），返回子节点与展开状态。
+fn render_tree_row(
+    ui: &mut Ui,
+    state: &mut SidebarState,
+    dir: &Path,
+    depth: u32,
+    current: &Path,
+    opened: &mut Option<PathBuf>,
+) -> (Vec<PathBuf>, bool) {
+    state.ensure_loaded(dir);
+    let key = path_key(dir);
+    let children = state.loaded.get(&key).cloned().unwrap_or_default();
+    let has_children = !children.is_empty();
     let is_expanded = state.expanded.get(&key).copied().unwrap_or(false);
-    let has_children = state
-        .loaded
-        .get(&key)
-        .map(|v| !v.is_empty())
-        .unwrap_or(true);
+    let selected = same_path(dir, current);
 
-    // 分配整行并推进光标
-    let (rect, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), 22.0),
-        Sense::click(),
-    );
-    let indent = 4.0 + depth as f32 * 14.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+    paint_row_bg(ui, rect, response.hovered(), selected);
 
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, 2.0, Color32::from_gray(55));
+    // 层级引导线（类似 Windows 树的竖向连线）
+    let line_x0 = rect.min.x + 4.0;
+    for level in 0..depth {
+        let lx = line_x0 + level as f32 * INDENT + 7.0;
+        ui.painter().line_segment(
+            [pos2(lx, rect.min.y), pos2(lx, rect.max.y)],
+            Stroke::new(1.0_f32, Color32::from_gray(70)),
+        );
     }
 
-    // 箭头（可点击区域 16px）
-    let arrow_rect = Rect::from_min_size(rect.min + vec2(indent, 0.0), vec2(16.0, rect.height()));
-    let arrow = if has_children {
-        if is_expanded { "▼" } else { "▶" }
-    } else {
-        " "
-    };
-    ui.painter().text(
-        arrow_rect.center(),
-        Align2::CENTER_CENTER,
-        arrow,
-        FontId::proportional(10.0),
-        Color32::from_gray(180),
-    );
+    let base_x = line_x0 + depth as f32 * INDENT;
 
-    // 文件夹名
+    // 展开 / 收起三角：用矢量绘制，避免嵌入字体缺少该字形而显示成方框
+    let arrow_rect = Rect::from_min_size(pos2(base_x, rect.center().y - 7.0), vec2(14.0, 14.0));
+    if has_children {
+        draw_triangle(
+            ui.painter(),
+            arrow_rect.center(),
+            is_expanded,
+            Color32::from_gray(185),
+        );
+    }
+
+    draw_folder_icon(
+        ui.painter(),
+        pos2(base_x + 26.0, rect.center().y),
+        is_expanded && has_children,
+    );
     ui.painter().text(
-        pos2(rect.min.x + indent + 18.0, rect.center().y),
+        pos2(base_x + 40.0, rect.center().y),
         Align2::LEFT_CENTER,
-        format!("📁 {dir_name}"),
+        display_name(dir),
         FontId::proportional(13.0),
-        if response.hovered() {
-            Color32::WHITE
-        } else {
-            Color32::from_gray(220)
-        },
+        text_color(selected, response.hovered()),
     );
 
-    // 点击：箭头 = 展开/收起；其余 = 进入目录
     if response.clicked() {
         let pos = response.interact_pointer_pos().unwrap_or_default();
         if arrow_rect.contains(pos) && has_children {
@@ -172,15 +309,119 @@ fn render_node(
             *entry = !*entry;
         } else {
             *opened = Some(dir.to_path_buf());
+            if has_children && !is_expanded {
+                state.expanded.insert(key.clone(), true);
+            }
         }
     }
 
-    // 展开的子节点
-    if is_expanded {
-        state.ensure_loaded(dir);
-        let sub = state.loaded.get(&key).cloned().unwrap_or_default();
-        for c in sub {
-            render_node(ui, state, &c, depth + 1, opened);
+    if selected && state.scroll_pending {
+        response.scroll_to_me(Some(Align::Center));
+        state.scroll_pending = false;
+    }
+
+    (children, is_expanded)
+}
+
+/// 用多边形画三角，不依赖字体字形。
+fn draw_triangle(painter: &Painter, center: Pos2, expanded: bool, color: Color32) {
+    let s = 4.0;
+    let points = if expanded {
+        vec![
+            pos2(center.x - s, center.y - s * 0.5),
+            pos2(center.x + s, center.y - s * 0.5),
+            pos2(center.x, center.y + s * 0.6),
+        ]
+    } else {
+        vec![
+            pos2(center.x - s * 0.6, center.y - s),
+            pos2(center.x + s * 0.8, center.y),
+            pos2(center.x - s * 0.6, center.y + s),
+        ]
+    };
+    painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+}
+
+fn paint_row_bg(ui: &Ui, rect: Rect, hovered: bool, selected: bool) {
+    let color = if selected {
+        Color32::from_rgb(38, 78, 130)
+    } else if hovered {
+        Color32::from_gray(58)
+    } else {
+        return;
+    };
+    ui.painter().rect_filled(rect.shrink(1.0), 2.0, color);
+}
+
+fn text_color(selected: bool, hovered: bool) -> Color32 {
+    if selected || hovered {
+        Color32::WHITE
+    } else {
+        Color32::from_gray(215)
+    }
+}
+
+/// 手绘文件夹图标，避免 emoji 在不同平台样式不一致。
+fn draw_folder_icon(painter: &Painter, center: Pos2, open: bool) {
+    let w = 13.0;
+    let h = 10.0;
+    let left = center.x - w / 2.0;
+    let top = center.y - h / 2.0 + 1.0;
+    let fill = if open {
+        Color32::from_rgb(255, 192, 82)
+    } else {
+        Color32::from_rgb(226, 172, 62)
+    };
+    let tab = Rect::from_min_size(pos2(left, top), vec2(w * 0.55, 3.0));
+    let body = Rect::from_min_size(pos2(left, top + 2.5), vec2(w, h - 2.5));
+    painter.rect_filled(tab, 1.0, fill);
+    painter.rect_filled(body, 1.0, fill);
+    painter.rect_stroke(body, 1.0_f32, Stroke::new(0.6_f32, Color32::from_rgb(150, 110, 40)));
+}
+
+fn display_name(dir: &Path) -> String {
+    if let Some(name) = dir.file_name() {
+        return name.to_string_lossy().to_string();
+    }
+    let s = dir.to_string_lossy();
+    #[cfg(windows)]
+    if s.len() == 3 && s.as_bytes()[1] == b':' {
+        let letter = s.chars().next().unwrap_or('C');
+        return if drive_type(dir) == 4 {
+            format!("网络位置 ({}:)", letter)
+        } else {
+            format!("本地磁盘 ({}:)", letter)
+        };
+    }
+    if s == "/" {
+        "根目录 (/)".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归测试：从 C: 下的目录启动时，根节点列表仍应包含所有盘符（如 D:），
+    /// 不能只保留当前目录所在的盘符。
+    #[test]
+    fn reveal_keeps_all_drive_roots() {
+        let mut state = SidebarState::default();
+        state.reveal(Path::new("C:\\Users\\liwuh\\Downloads"));
+        let roots = state.roots();
+        #[cfg(windows)]
+        {
+            assert!(roots.iter().any(|p| same_path(p, Path::new("C:\\"))));
+            if Path::new("D:\\").exists() {
+                assert!(
+                    roots.iter().any(|p| same_path(p, Path::new("D:\\"))),
+                    "roots = {roots:?}"
+                );
+            }
         }
+        #[cfg(not(windows))]
+        assert_eq!(roots.len(), 1);
     }
 }

@@ -29,7 +29,15 @@ pub struct LoadRequest {
 }
 
 enum LoadEvent {
-    Done(egui::TextureHandle, PathBuf, u32, u32, u32, u32, Option<ExifInfo>),
+    Done(
+        egui::TextureHandle,
+        PathBuf,
+        u32,
+        u32,
+        u32,
+        u32,
+        Option<ExifInfo>,
+    ),
     Err(PathBuf, String),
 }
 
@@ -192,7 +200,11 @@ fn extract_exif(path: &Path) -> Option<ExifInfo> {
     let mut entries: Vec<(String, String)> = Vec::new();
     for f in exif.fields() {
         let name = format!("{}", f.tag);
-        let value = f.display_value().to_string();
+        let value = if f.tag == exif::Tag::Orientation {
+            f.value.get_uint(0).unwrap_or(1).to_string()
+        } else {
+            f.display_value().to_string()
+        };
         // 只保留常见字段，过滤过长的
         if value.len() <= 200 {
             entries.push((name, value));

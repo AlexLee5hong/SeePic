@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 /// 应用配置：快速复制/移动的目标目录 + 偏好设置
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
 pub struct Config {
     /// 快速复制/移动面板的 9 个目标目录
     pub destinations: Vec<String>,
@@ -48,7 +49,13 @@ impl Config {
         let path = config_path();
         fs::read_to_string(&path)
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+            .map(|mut config| {
+                config.destinations.resize(9, String::new());
+                config.slideshow_secs = config.slideshow_secs.clamp(0.5, 3600.0);
+                config.panel_height = config.panel_height.clamp(64.0, 320.0);
+                config
+            })
             .unwrap_or_default()
     }
 
@@ -68,7 +75,7 @@ impl Config {
         if s.is_empty() {
             return None;
         }
-        let expanded = if let Some(rest) = s.strip_prefix("~/") {
+        let expanded = if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
             let home = dirs_home()?;
             home.join(rest)
         } else if s == "~" {
@@ -82,6 +89,30 @@ impl Config {
 
 fn dirs_home() -> Option<PathBuf> {
     directories::UserDirs::new().map(|u| u.home_dir().to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_keeps_preferences_and_defaults_new_fields() {
+        let config: Config = serde_json::from_str(r#"{"show_panel":true}"#).unwrap();
+        assert!(config.show_panel);
+        assert_eq!(config.panel_height, Config::default().panel_height);
+        assert_eq!(config.destinations.len(), 9);
+    }
+
+    #[test]
+    fn home_paths_support_both_separators() {
+        let config = Config {
+            destinations: vec!["~/Pictures".into(), "~\\Pictures".into()],
+            ..Config::default()
+        };
+        let expected = dirs_home().unwrap().join("Pictures");
+        assert_eq!(config.resolve_dest(0), Some(expected.clone()));
+        assert_eq!(config.resolve_dest(1), Some(expected));
+    }
 }
 
 /// 判断一个字符串路径是否指向已存在的目录

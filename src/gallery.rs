@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 /// 支持的图片扩展名（小写，不含点；与 Path::extension() 返回值一致）
 pub const IMAGE_EXTS: &[&str] = &[
-    "jpg", "jpeg", "jpe", "jfif", "png", "apng", "gif", "bmp", "dib", "webp", "tif", "tiff",
-    "ico", "hdr", "avif", "qoi", "tga", "pnm", "pbm", "pgm", "ppm", "exr", "ff",
+    "jpg", "jpeg", "jpe", "jfif", "png", "apng", "gif", "bmp", "dib", "webp", "tif", "tiff", "ico",
+    "hdr",
 ];
 
 /// 判断文件是否为支持的图片格式
@@ -41,8 +41,8 @@ fn natural_cmp(a: &Path, b: &Path) -> std::cmp::Ordering {
     let mut ia = 0usize;
     let mut ib = 0usize;
     loop {
-        let (ca, rest_a) = next_chunk(sa, ia);
-        let (cb, rest_b) = next_chunk(sb, ib);
+        let (ca, _) = next_chunk(sa, ia);
+        let (cb, _) = next_chunk(sb, ib);
         ia += ca.len();
         ib += cb.len();
         let na: Option<u64> = ca.parse().ok();
@@ -195,6 +195,7 @@ impl Gallery {
             }
             self.shuffle_order = Some(order);
         } else {
+            self.index = self.real_index().unwrap_or(0);
             self.shuffle_order = None;
         }
     }
@@ -202,17 +203,21 @@ impl Gallery {
     /// 从文件列表重建，保持当前文件
     pub fn rescan(&mut self) {
         let cur = self.current().cloned();
+        let shuffled = self.shuffle_order.take().is_some();
         self.files = scan_dir(&self.dir);
         if let Some(c) = cur {
             if let Some(pos) = self.files.iter().position(|f| f == &c) {
                 self.index = pos;
+                if shuffled {
+                    self.toggle_shuffle();
+                }
                 return;
             }
         }
         if self.index >= self.files.len() {
             self.index = self.files.len().saturating_sub(1);
         }
-        if self.shuffle_order.is_some() {
+        if shuffled {
             self.toggle_shuffle();
         }
     }
@@ -238,6 +243,63 @@ impl Gallery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_gallery() -> Gallery {
+        Gallery {
+            dir: PathBuf::new(),
+            files: ["a.png", "b.png", "c.png"]
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
+            index: 1,
+            shuffle_order: Some(vec![2, 0, 1]),
+        }
+    }
+
+    #[test]
+    fn disabling_shuffle_preserves_current_image() {
+        let mut gallery = sample_gallery();
+        let current = gallery.current().cloned();
+        gallery.toggle_shuffle();
+        assert!(gallery.shuffle_order.is_none());
+        assert_eq!(gallery.current().cloned(), current);
+        assert_eq!(gallery.index, 0);
+    }
+
+    #[test]
+    fn removing_shuffled_file_keeps_valid_order() {
+        let mut gallery = sample_gallery();
+        gallery.remove_file(1);
+        let mut order = gallery.shuffle_order.clone().unwrap();
+        order.sort();
+        assert_eq!(order, vec![0, 1]);
+        assert_eq!(gallery.current(), Some(&PathBuf::from("a.png")));
+    }
+
+    #[test]
+    fn rescan_rebuilds_shuffle_after_directory_changes() {
+        let dir = std::env::temp_dir().join(format!("seepic_rescan_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.png", "b.png", "c.png"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let mut gallery = Gallery::new(dir.clone());
+        gallery.index = 1;
+        gallery.toggle_shuffle();
+        let current = gallery.current().cloned();
+        std::fs::write(dir.join("d.png"), b"x").unwrap();
+        gallery.rescan();
+        assert_eq!(gallery.current().cloned(), current);
+        let mut order = gallery.shuffle_order.clone().unwrap();
+        order.sort();
+        assert_eq!(order, vec![0, 1, 2, 3]);
+        gallery.toggle_shuffle();
+        assert_eq!(gallery.current().cloned(), current);
+        for name in ["a.png", "b.png", "c.png", "d.png"] {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn scan_finds_common_image_extensions_case_insensitive() {

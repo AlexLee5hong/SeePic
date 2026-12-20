@@ -9,7 +9,7 @@ Current version: **0.4.0**.
 ## Features
 
 - **Two views** — a responsive thumbnail wall (default) and a single-image view. `Enter` toggles between them, `Esc` returns to the wall.
-- **Directory tree** in the left sidebar (`[`), with lazy-loaded subfolders.
+- **Windows Explorer-style directory tree** in the left sidebar (`[`): fixed drive roots, expand/collapse arrows, hierarchy guide lines, current folder highlighted and auto-revealed, plus Quick Access shortcuts. Subfolders are loaded lazily.
 - **Fast decoding** — JPEGs are decoded at reduced resolution with zune-jpeg's scaled IDCT, so a 6000×4000 photo is only decoded at the size you actually see. Thumbnails are LRU-cached.
 - **EXIF panel** (`I`) and original resolution in the status bar.
 - **Quick copy / move** (`C` / `M`) into any of nine configurable destination folders, selected with `1`–`9`.
