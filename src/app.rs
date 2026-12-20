@@ -8,6 +8,7 @@ use crate::sidebar::SidebarState;
 use crate::theme::{self, Palette};
 use crate::thumbs::{
     thumb_pixel_size, ThumbCache, ThumbWant, PRELOAD_DELAY_SECS, PRELOAD_MARGIN_PX,
+    PRELOAD_MAX_ITEMS,
 };
 use egui::*;
 use std::path::{Path, PathBuf};
@@ -211,10 +212,10 @@ impl App {
             wall_scroll_pending: false,
             wall_scroll_offset: Vec2::ZERO,
             wall_scroll_dir: 0.0,
-            wall_preload_at: 0.0,
+            wall_preload_at: f64::INFINITY,
             panel_scroll_offset: Vec2::ZERO,
             panel_scroll_dir: 0.0,
-            panel_preload_at: 0.0,
+            panel_preload_at: f64::INFINITY,
             thumb_wants: Vec::new(),
             startup_done: false,
             settings_ui: SettingsUi::default(),
@@ -377,14 +378,16 @@ impl App {
         self.reset_thumb_scroll();
     }
 
-    /// 切换目录后重置缩略图滚动/预加载状态，并允许重试之前失败的文件
+    /// 切换目录后重置缩略图滚动/预加载状态，并允许重试之前失败的文件。
+    /// 预加载先保持未启用（INFINITY），只有真正发生滚动后才在停止后启动，
+    /// 避免启动/切换目录时立刻把视口外大片缩略图加入后台队列拖慢首屏。
     fn reset_thumb_scroll(&mut self) {
         self.wall_scroll_offset = Vec2::ZERO;
         self.wall_scroll_dir = 0.0;
-        self.wall_preload_at = 0.0;
+        self.wall_preload_at = f64::INFINITY;
         self.panel_scroll_offset = Vec2::ZERO;
         self.panel_scroll_dir = 0.0;
-        self.panel_preload_at = 0.0;
+        self.panel_preload_at = f64::INFINITY;
         self.thumbs.clear_failed();
     }
 
@@ -1516,6 +1519,7 @@ impl App {
 
         // 按滚动方向排序：继续滚动时优先加载即将进入视口的项（qimgv 的 lastScrollDirection）
         order_thumb_indices(&mut visible_idx, &mut preload_idx, self.panel_scroll_dir);
+        preload_idx.truncate(PRELOAD_MAX_ITEMS);
         let preload_enabled = now >= self.panel_preload_at;
         let visible: Vec<PathBuf> = visible_idx
             .iter()
@@ -1534,13 +1538,11 @@ impl App {
             visible,
             preload,
         });
-        if !preload_enabled && !preload_idx.is_empty() {
+        if !preload_enabled && !preload_idx.is_empty() && self.panel_preload_at.is_finite() {
             let wait = (self.panel_preload_at - now).max(0.0);
             cc.request_repaint_after(std::time::Duration::from_secs_f64(wait));
         }
 
-        let opts = self.thumb_texture_options();
-        self.thumbs.poll(cc.clone(), opts);
         if let Some(i) = goto_index {
             self.gallery.goto(i);
             if self.view == View::Gallery {
@@ -1753,6 +1755,7 @@ impl App {
         // 按滚动方向排序：向下滚动时优先加载下方即将进入视口的项，
         // 向上滚动时优先加载上方/靠前的项
         order_thumb_indices(&mut visible_idx, &mut preload_idx, self.wall_scroll_dir);
+        preload_idx.truncate(PRELOAD_MAX_ITEMS);
         // 滚动刚停止后先只加载可见项；延迟结束后再加入视口外预加载项
         let preload_enabled = now >= self.wall_preload_at;
         let visible: Vec<PathBuf> = visible_idx
@@ -1772,7 +1775,7 @@ impl App {
             visible,
             preload,
         });
-        if !preload_enabled && !preload_idx.is_empty() {
+        if !preload_enabled && !preload_idx.is_empty() && self.wall_preload_at.is_finite() {
             let wait = (self.wall_preload_at - now).max(0.0);
             cc.request_repaint_after(std::time::Duration::from_secs_f64(wait));
         }

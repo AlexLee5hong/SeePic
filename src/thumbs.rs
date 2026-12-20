@@ -20,6 +20,12 @@ use std::time::UNIX_EPOCH;
 pub const PRELOAD_MARGIN_PX: f32 = 1500.0;
 /// 滚动停止后延迟预加载的时间（秒），避免快速滚动时做无用功
 pub const PRELOAD_DELAY_SECS: f64 = 0.15;
+/// 单次预加载最多排队的缩略图数量：视口外只需就近预热少量几行，
+/// 避免启动或滚动时一次性把大片离屏区域（数百张）全部解码。
+pub const PRELOAD_MAX_ITEMS: usize = 48;
+/// 每帧最多上传的缩略图纹理数量：把纹理创建与解码结果处理分摊到多帧，
+/// 避免启动/滚动时大量结果同时就绪导致一帧长时间阻塞。
+const POLL_TEXTURE_BUDGET: usize = 8;
 
 /// 缩略图缓存键：同一张图在不同显示尺寸下使用不同的缩略图档位
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -347,40 +353,62 @@ fn worker_loop(
 }
 
 /// 根据各视图请求规划待生成队列：全部可见项优先（保持传入顺序），
-/// 其次是预加载项；跳过已缓存、已失败和正在处理的键。
+/// 其次是受「缓存剩余容量」和 `PRELOAD_MAX_ITEMS` 限制的预加载项；
+/// 同时返回本帧所有被需要的键（用于 LRU 淘汰时保护，避免刚加载的可见/预加载项被淘汰后反复重建）。
 fn plan_queue(
     wants: &[ThumbWant],
     cache: &HashMap<ThumbKey, TextureHandle>,
     failed: &HashSet<ThumbKey>,
     running: &HashSet<ThumbKey>,
-) -> VecDeque<ThumbKey> {
-    let mut desired: VecDeque<ThumbKey> = VecDeque::new();
-    let mut seen: HashSet<ThumbKey> = HashSet::new();
-    let mut push = |key: ThumbKey| {
-        if cache.contains_key(&key) || failed.contains(&key) || running.contains(&key) {
-            return;
-        }
-        if seen.insert(key.clone()) {
-            desired.push_back(key);
-        }
-    };
+    max_cache: usize,
+) -> (VecDeque<ThumbKey>, HashSet<ThumbKey>) {
+    let mut pending: VecDeque<ThumbKey> = VecDeque::new();
+    let mut wanted: HashSet<ThumbKey> = HashSet::new();
+
+    // 1) 可见项：不限制数量，去重并保持传入优先级
+    let mut visible_keys: Vec<ThumbKey> = Vec::new();
     for want in wants {
         for path in &want.visible {
-            push(ThumbKey {
+            let key = ThumbKey {
                 path: path.clone(),
                 size: want.size,
-            });
+            };
+            if wanted.insert(key.clone()) {
+                visible_keys.push(key);
+            }
         }
     }
-    for want in wants {
+    for key in visible_keys {
+        if cache.contains_key(&key) || failed.contains(&key) || running.contains(&key) {
+            continue;
+        }
+        pending.push_back(key);
+    }
+
+    // 2) 预加载项：为可见项留出缓存空间，并且一次最多预加载固定数量
+    let budget_by_cache = max_cache.saturating_sub(wanted.len());
+    let preload_budget = budget_by_cache.min(PRELOAD_MAX_ITEMS);
+    let mut preload_selected = 0usize;
+    'preload: for want in wants {
         for path in &want.preload {
-            push(ThumbKey {
+            if preload_selected >= preload_budget {
+                break 'preload;
+            }
+            let key = ThumbKey {
                 path: path.clone(),
                 size: want.size,
-            });
+            };
+            if failed.contains(&key) || !wanted.insert(key.clone()) {
+                continue;
+            }
+            preload_selected += 1;
+            if cache.contains_key(&key) || running.contains(&key) {
+                continue;
+            }
+            pending.push_back(key);
         }
     }
-    desired
+    (pending, wanted)
 }
 
 fn spawn_workers(
@@ -409,6 +437,10 @@ pub struct ThumbCache {
     order: VecDeque<ThumbKey>,
     /// 解码失败的键（避免每帧重复尝试）
     failed: HashSet<ThumbKey>,
+    /// 本帧需要的键（可见 + 选中的预加载），LRU 淘汰时优先淘汰已不再需要的旧缓存
+    wanted: HashSet<ThumbKey>,
+    /// 本帧预算用完，仍有已完成的缩略图结果等待下一帧处理
+    poll_deferred: bool,
     /// 缓存上限（可在设置中调整）
     max_cache: usize,
 }
@@ -436,6 +468,8 @@ impl ThumbCache {
             cache: HashMap::new(),
             order: VecDeque::new(),
             failed: HashSet::new(),
+            wanted: HashSet::new(),
+            poll_deferred: false,
             max_cache,
         }
     }
@@ -473,12 +507,14 @@ impl ThumbCache {
             Ok(g) => g,
             Err(_) => return,
         };
-        let desired = plan_queue(
+        let (desired, wanted) = plan_queue(
             wants,
             &self.cache,
             &self.failed,
             &st.running,
+            self.max_cache,
         );
+        self.wanted = wanted;
         if st.queue != desired {
             st.queue = desired;
             self.shared.cv.notify_all();
@@ -490,15 +526,20 @@ impl ThumbCache {
         if let Ok(mut st) = self.shared.state.lock() {
             st.queue.clear();
         }
+        self.wanted.clear();
     }
 
-    /// UI 线程轮询：分配纹理并入缓存
+    /// UI 线程轮询：分配纹理并入缓存。
+    /// 每帧最多处理固定数量的结果，剩余结果留到下一帧，避免一帧内集中创建大量纹理而卡住界面。
     pub fn poll(&mut self, cc: eframe::egui::Context, options: egui::TextureOptions) {
-        loop {
+        self.poll_deferred = false;
+        let mut processed = 0usize;
+        while processed < POLL_TEXTURE_BUDGET {
             let event = match self.rx.try_recv() {
                 Ok(e) => e,
                 Err(_) => return,
             };
+            processed += 1;
             match event {
                 ThumbEvent::Done(pixels) => {
                     let key = pixels.key.clone();
@@ -535,15 +576,22 @@ impl ThumbCache {
                 }
             }
         }
+        // 达到本帧处理上限：后台可能还有结果等待，下一帧继续轮询
+        self.poll_deferred = true;
     }
 
     fn evict_if_needed(&mut self) {
         while self.cache.len() > self.max_cache {
-            if let Some(old) = self.order.pop_front() {
-                self.cache.remove(&old);
-            } else {
+            // 优先淘汰当前不再需要的旧纹理；若都已过期再从最久未使用的开始
+            let idx = self
+                .order
+                .iter()
+                .position(|k| !self.wanted.contains(k))
+                .unwrap_or(0);
+            let Some(old) = self.order.remove(idx) else {
                 break;
-            }
+            };
+            self.cache.remove(&old);
         }
     }
 
@@ -580,8 +628,11 @@ impl ThumbCache {
         self.failed.clear();
     }
 
-    /// 是否还有缩略图在后台生成中（用于持续请求重绘）
+    /// 是否还有缩略图在后台生成中或待 UI 处理（用于持续请求重绘）
     pub fn has_inflight(&self) -> bool {
+        if self.poll_deferred {
+            return true;
+        }
         match self.shared.state.lock() {
             Ok(st) => !st.queue.is_empty() || !st.running.is_empty(),
             Err(_) => false,
@@ -692,10 +743,17 @@ mod tests {
     }
 
     fn plan_keys(wants: &[ThumbWant]) -> Vec<(String, u32)> {
-        plan_queue(wants, &HashMap::new(), &HashSet::new(), &HashSet::new())
-            .iter()
-            .map(|k| (k.path.display().to_string(), k.size))
-            .collect()
+        plan_queue(
+            wants,
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            240,
+        )
+        .0
+        .iter()
+        .map(|k| (k.path.display().to_string(), k.size))
+        .collect()
     }
 
     #[test]
@@ -760,12 +818,33 @@ mod tests {
             ],
             preload: vec![],
         }];
-        let keys = plan_queue(&wants, &HashMap::new(), &failed, &running);
+        let (keys, _wanted) =
+            plan_queue(&wants, &HashMap::new(), &failed, &running, 240);
         let keys: Vec<String> = keys
             .iter()
             .map(|k| k.path.display().to_string())
             .collect();
         assert_eq!(keys, vec!["ok.png".to_string()]);
+    }
+
+    #[test]
+    fn plan_queue_caps_preloads_to_cache_budget_and_item_limit() {
+        // 缓存很小时：预加载只能占用除可见项外的剩余容量，避免加载后立刻被淘汰而反复重建
+        let wants = [ThumbWant {
+            size: 128,
+            visible: vec![PathBuf::from("v1.png"), PathBuf::from("v2.png")],
+            preload: (0..80).map(|i| PathBuf::from(format!("p{i}.png"))).collect(),
+        }];
+        let (pending, wanted) =
+            plan_queue(&wants, &HashMap::new(), &HashSet::new(), &HashSet::new(), 10);
+        assert_eq!(wanted.len(), 10);
+        assert_eq!(pending.len(), 10);
+
+        // 缓存充足时：预加载数量仍受 PRELOAD_MAX_ITEMS 限制
+        let (pending, wanted) =
+            plan_queue(&wants, &HashMap::new(), &HashSet::new(), &HashSet::new(), 240);
+        assert_eq!(wanted.len(), 2 + PRELOAD_MAX_ITEMS);
+        assert_eq!(pending.len(), 2 + PRELOAD_MAX_ITEMS);
     }
 
     #[test]

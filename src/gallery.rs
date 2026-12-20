@@ -28,28 +28,68 @@ pub fn scan_dir(dir: &Path) -> Vec<PathBuf> {
 
 /// 按指定排序模式扫描目录中的图片文件
 pub fn scan_dir_sorted(dir: &Path, mode: SortMode) -> Vec<PathBuf> {
-    let mut out = Vec::new();
+    let mut items: Vec<PathBuf> = Vec::new();
     if let Ok(entries) = fs::read_dir(dir) {
-        let mut items: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && is_image_file(p))
-            .collect();
-        items.sort_by(|a, b| match mode {
-            SortMode::NameAsc => natural_cmp(a, b),
-            SortMode::NameDesc => natural_cmp(b, a),
-            SortMode::Newest => modified_nanos(b)
-                .cmp(&modified_nanos(a))
-                .then_with(|| natural_cmp(a, b)),
-            SortMode::Oldest => modified_nanos(a)
-                .cmp(&modified_nanos(b))
-                .then_with(|| natural_cmp(a, b)),
-            SortMode::Largest => file_size(b).cmp(&file_size(a)).then_with(|| natural_cmp(a, b)),
-            SortMode::Smallest => file_size(a).cmp(&file_size(b)).then_with(|| natural_cmp(a, b)),
-        });
-        out = items;
+        for e in entries.filter_map(|e| e.ok()) {
+            let p = e.path();
+            // 先按扩展名过滤，避免对目录/非图片文件逐个查询元数据
+            if !is_image_file(&p) {
+                continue;
+            }
+            let is_file = e
+                .file_type()
+                .map(|t| t.is_file())
+                .unwrap_or_else(|_| p.is_file());
+            if is_file {
+                items.push(p);
+            }
+        }
+        match mode {
+            SortMode::NameAsc => items.sort_by(|a, b| natural_cmp(a, b)),
+            SortMode::NameDesc => items.sort_by(|a, b| natural_cmp(b, a)),
+            SortMode::Newest => {
+                let mut keyed: Vec<(u128, PathBuf)> = items
+                    .into_iter()
+                    .map(|p| (modified_nanos(&p), p))
+                    .collect();
+                keyed.sort_by(|a, b| {
+                    b.0.cmp(&a.0).then_with(|| natural_cmp(&a.1, &b.1))
+                });
+                items = keyed.into_iter().map(|(_, p)| p).collect();
+            }
+            SortMode::Oldest => {
+                let mut keyed: Vec<(u128, PathBuf)> = items
+                    .into_iter()
+                    .map(|p| (modified_nanos(&p), p))
+                    .collect();
+                keyed.sort_by(|a, b| {
+                    a.0.cmp(&b.0).then_with(|| natural_cmp(&a.1, &b.1))
+                });
+                items = keyed.into_iter().map(|(_, p)| p).collect();
+            }
+            SortMode::Largest => {
+                let mut keyed: Vec<(u64, PathBuf)> = items
+                    .into_iter()
+                    .map(|p| (file_size(&p), p))
+                    .collect();
+                keyed.sort_by(|a, b| {
+                    b.0.cmp(&a.0).then_with(|| natural_cmp(&a.1, &b.1))
+                });
+                items = keyed.into_iter().map(|(_, p)| p).collect();
+            }
+            SortMode::Smallest => {
+                let mut keyed: Vec<(u64, PathBuf)> = items
+                    .into_iter()
+                    .map(|p| (file_size(&p), p))
+                    .collect();
+                keyed.sort_by(|a, b| {
+                    a.0.cmp(&b.0).then_with(|| natural_cmp(&a.1, &b.1))
+                });
+                items = keyed.into_iter().map(|(_, p)| p).collect();
+            }
+        }
     }
-    out
+    items
 }
 
 fn modified_nanos(path: &Path) -> u128 {
@@ -67,14 +107,19 @@ fn file_size(path: &Path) -> u64 {
 
 /// 目录是否包含至少一张支持的图片
 pub fn dir_has_images(dir: &Path) -> bool {
-    fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .any(|p| p.is_file() && is_image_file(&p))
-        })
-        .unwrap_or(false)
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if !is_image_file(&p) {
+            continue;
+        }
+        if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            return true;
+        }
+    }
+    false
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {

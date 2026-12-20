@@ -14,6 +14,8 @@ pub struct SidebarState {
     expanded: HashMap<String, bool>,
     /// 已扫描过子目录的目录，避免每帧重复读盘
     loaded: HashMap<String, Vec<PathBuf>>,
+    /// 折叠节点是否包含子目录（按需探测一次，不必扫描整棵子树）
+    has_children: HashMap<String, bool>,
     /// 树根节点（Windows 各盘符 / Unix 根目录）
     roots: Vec<PathBuf>,
     /// 上一次定位的目录，用于只在切换目录时重建展开状态
@@ -33,6 +35,7 @@ impl SidebarState {
         }
         self.last_path = Some(key);
         self.loaded.clear();
+        self.has_children.clear();
         self.scroll_pending = true;
 
         // Windows 资源管理器行为：自动展开祖先节点以露出当前目录
@@ -60,7 +63,26 @@ impl SidebarState {
 
     fn ensure_loaded(&mut self, dir: &Path) {
         let key = path_key(dir);
-        self.loaded.entry(key).or_insert_with(|| list_subdirs(dir));
+        if !self.loaded.contains_key(&key) {
+            let children = list_subdirs(dir);
+            self.has_children.insert(key.clone(), !children.is_empty());
+            self.loaded.insert(key, children);
+        }
+    }
+
+    /// 折叠行只需要知道「有没有子目录」：逐个探测到第一个即停止，
+    /// 避免像以前那样对每个可见的折叠目录都扫描全部子项。
+    fn has_children(&mut self, dir: &Path) -> bool {
+        let key = path_key(dir);
+        if let Some(&v) = self.has_children.get(&key) {
+            return v;
+        }
+        if let Some(children) = self.loaded.get(&key) {
+            return !children.is_empty();
+        }
+        let has = dir_has_subdir(dir);
+        self.has_children.insert(key, has);
+        has
     }
 }
 
@@ -102,9 +124,17 @@ fn is_local_drive(path: &Path) -> bool {
 fn detect_roots() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
-        let mut roots: Vec<PathBuf> = ('A'..='Z')
-            .map(|c| PathBuf::from(format!("{}:\\", c)))
-            .filter(|p| p.exists() && is_local_drive(p))
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetLogicalDrives() -> u32;
+        }
+        // 直接读取逻辑驱动器位掩码，避免逐个盘符 exists()：
+        // 在某些机器上探测不存在的软驱 A:/B: 会阻塞数百毫秒，拖慢首帧。
+        let mask = unsafe { GetLogicalDrives() };
+        let mut roots: Vec<PathBuf> = (0..26u32)
+            .filter(|i| mask & (1 << i) != 0)
+            .map(|i| PathBuf::from(format!("{}:\\", (b'A' + i as u8) as char)))
+            .filter(|p| is_local_drive(p))
             .collect();
         if roots.is_empty() {
             roots.push(PathBuf::from("C:\\"));
@@ -117,17 +147,31 @@ fn detect_roots() -> Vec<PathBuf> {
     }
 }
 
+/// 判断目录是否至少有一个非隐藏子目录：找到第一个就返回，避免扫描整目录。
+fn dir_has_subdir(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            return true;
+        }
+    }
+    false
+}
+
 fn list_subdirs(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir)
         .map(|rd| {
             rd.filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .filter(|p| {
-                    !p.file_name()
-                        .map(|n| n.to_string_lossy().starts_with('.'))
-                        .unwrap_or(false)
+                .filter(|e| {
+                    !e.file_name().to_string_lossy().starts_with('.')
+                        && e.file_type().map(|t| t.is_dir()).unwrap_or(false)
                 })
+                .map(|e| e.path())
                 .collect()
         })
         .unwrap_or_default()
@@ -320,11 +364,16 @@ fn render_tree_row(
     lang: Lang,
     pal: &Palette,
 ) -> (Vec<PathBuf>, bool) {
-    state.ensure_loaded(dir);
     let key = path_key(dir);
-    let children = state.loaded.get(&key).cloned().unwrap_or_default();
-    let has_children = !children.is_empty();
     let is_expanded = state.expanded.get(&key).copied().unwrap_or(false);
+    let (children, has_children) = if is_expanded {
+        state.ensure_loaded(dir);
+        let children = state.loaded.get(&key).cloned().unwrap_or_default();
+        let has_children = !children.is_empty();
+        (children, has_children)
+    } else {
+        (Vec::new(), state.has_children(dir))
+    };
     let selected = same_path(dir, current);
     let in_quick = quick_paths.iter().any(|q| same_path(q, dir));
 
