@@ -1197,11 +1197,19 @@ impl App {
                 self.fit_mode = FitMode::Actual;
             }
         }
-        // 双击图片进入全屏；退出统一使用 Esc。
+        // 双击图片进入全屏；全屏浏览时再次双击退出全屏并返回图片墙
         if self.edit_mode == EditMode::None
             && ctx.input(|i| i.pointer.button_double_clicked(PointerButton::Primary))
         {
-            self.fullscreen = true;
+            if self.fullscreen {
+                self.fullscreen = false;
+                self.view = View::Wall;
+                self.wall_scroll_pending = true;
+                self.slideshow = false;
+                self.panel = Panel::None;
+            } else {
+                self.fullscreen = true;
+            }
         }
         // 裁剪框选
         if self.edit_mode == EditMode::Crop {
