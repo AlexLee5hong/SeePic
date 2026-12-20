@@ -91,6 +91,8 @@ impl Default for ScaleFilter {
 pub struct Config {
     /// 快速复制/移动面板的 9 个目标目录
     pub destinations: Vec<String>,
+    /// 用户手动添加到侧边栏「快速访问」的目录
+    pub quick_access: Vec<String>,
     /// 幻灯片间隔（秒）
     pub slideshow_secs: f32,
     /// 缩略图面板高度（像素）
@@ -173,6 +175,7 @@ impl Default for Config {
                 "".into(),
                 "".into(),
             ],
+            quick_access: Vec::new(),
             slideshow_secs: 3.0,
             panel_height: 120.0,
             show_panel: false,
@@ -234,6 +237,7 @@ impl Config {
     pub fn sanitize(&mut self) {
         self.destinations.resize(9, String::new());
         self.destinations.truncate(9);
+        self.quick_access.retain(|s| !s.trim().is_empty());
         self.slideshow_secs = clamp_finite(self.slideshow_secs, 0.5, 3600.0, 3.0);
         self.panel_height = clamp_finite(self.panel_height, 60.0, 320.0, 120.0);
         self.wall_cell = clamp_finite(self.wall_cell, 90.0, 320.0, 180.0);
@@ -255,19 +259,49 @@ impl Config {
 
     /// 展开 `~` 为用户主目录
     pub fn resolve_dest(&self, i: usize) -> Option<PathBuf> {
-        let s = self.destinations.get(i)?.trim();
-        if s.is_empty() {
-            return None;
+        expand_tilde(self.destinations.get(i)?)
+    }
+
+    /// 已展开并去重后的用户自定义「快速访问」目录
+    pub fn quick_access_dirs(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = Vec::new();
+        for s in &self.quick_access {
+            if let Some(p) = expand_tilde(s) {
+                if p.is_dir() && !out.iter().any(|q| q == &p) {
+                    out.push(p);
+                }
+            }
         }
-        let expanded = if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
-            let home = dirs_home()?;
-            home.join(rest)
-        } else if s == "~" {
-            dirs_home()?
-        } else {
-            PathBuf::from(s)
-        };
-        Some(expanded)
+        out
+    }
+
+    /// 添加一个目录到「快速访问」；已存在时返回 false
+    pub fn add_quick_access(&mut self, dir: &std::path::Path) -> bool {
+        if self
+            .quick_access
+            .iter()
+            .filter_map(|s| expand_tilde(s))
+            .any(|p| p == dir)
+        {
+            return false;
+        }
+        self.quick_access
+            .push(dir.to_string_lossy().into_owned());
+        true
+    }
+}
+
+fn expand_tilde(s: &str) -> Option<PathBuf> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
+        Some(dirs_home()?.join(rest))
+    } else if s == "~" {
+        dirs_home()
+    } else {
+        Some(PathBuf::from(s))
     }
 }
 
@@ -335,6 +369,18 @@ mod tests {
         assert_eq!(config.zoom_step, 1.0);
         assert_eq!(config.jpeg_quality, 1);
         assert_eq!(config.thumb_cache_size, 32);
+    }
+
+    #[test]
+    fn quick_access_adds_dedupes_and_round_trips() {
+        let dir = std::env::temp_dir();
+        let mut config = Config::default();
+        assert!(config.add_quick_access(&dir));
+        assert!(!config.add_quick_access(&dir));
+        let json = serde_json::to_string(&config).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.quick_access.len(), 1);
+        assert!(back.quick_access_dirs().iter().any(|p| p == &dir));
     }
 
     #[test]

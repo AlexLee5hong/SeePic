@@ -1955,22 +1955,29 @@ impl eframe::App for App {
 
         // 左侧目录树面板
         if self.show_sidebar && !self.fullscreen {
-            let mut open_dir: Option<PathBuf> = None;
+            let quick_dirs = self.config.quick_access_dirs();
+            let mut result = crate::sidebar::SidebarResult::default();
             SidePanel::left("dir_tree")
                 .resizable(true)
                 .default_width(240.0)
                 .frame(Frame::none().fill(pal.sidebar))
                 .show(ctx, |ui| {
                     let current = self.gallery.dir.clone();
-                    open_dir = crate::sidebar::render(
+                    result = crate::sidebar::render(
                         ui,
                         &mut self.sidebar_state,
                         &current,
+                        &quick_dirs,
                         self.lang,
                         &pal,
                     );
                 });
-            if let Some(dir) = open_dir {
+            if let Some(dir) = result.add_quick {
+                if self.config.add_quick_access(&dir) {
+                    self.config.save();
+                }
+            }
+            if let Some(dir) = result.open {
                 self.open_directory(dir);
             }
         }

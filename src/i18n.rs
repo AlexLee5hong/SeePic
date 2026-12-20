@@ -179,6 +179,7 @@ pub enum K {
     SidebarLocalDisk,
     SidebarNetwork,
     SidebarRoot,
+    SidebarAddQuickAccess,
 
     // ── 帮助面板 ──
     HelpNavigation,
@@ -414,6 +415,7 @@ translations!(zh_cn {
     SidebarLocalDisk => "本地磁盘 ({letter}:)",
     SidebarNetwork => "网络位置 ({letter}:)",
     SidebarRoot => "根目录 (/)",
+    SidebarAddQuickAccess => "添加到快速访问",
 
     HelpNavigation => "导航",
     HelpNavImages => "{prev} / {next} ：上一张 / 下一张（也可用滚轮）",
@@ -631,6 +633,7 @@ translations!(en_us {
     SidebarLocalDisk => "Local Disk ({letter}:)",
     SidebarNetwork => "Network ({letter}:)",
     SidebarRoot => "Root (/)",
+    SidebarAddQuickAccess => "Add to Quick Access",
 
     HelpNavigation => "Navigation",
     HelpNavImages => "{prev} / {next} : Previous / next image (mouse wheel also works)",
@@ -848,6 +851,7 @@ translations!(de_de {
     SidebarLocalDisk => "Lokaler Datenträger ({letter}:)",
     SidebarNetwork => "Netzlaufwerk ({letter}:)",
     SidebarRoot => "Wurzelverzeichnis (/)",
+    SidebarAddQuickAccess => "Zum Schnellzugriff hinzufügen",
 
     HelpNavigation => "Navigation",
     HelpNavImages => "{prev} / {next} : Vorheriges / nächstes Bild (auch Mausrad)",
@@ -1065,6 +1069,7 @@ translations!(ru_ru {
     SidebarLocalDisk => "Локальный диск ({letter}:)",
     SidebarNetwork => "Сетевой диск ({letter}:)",
     SidebarRoot => "Корень (/)",
+    SidebarAddQuickAccess => "Добавить в быстрый доступ",
 
     HelpNavigation => "Навигация",
     HelpNavImages => "{prev} / {next} : предыдущее / следующее изображение (также колесом мыши)",

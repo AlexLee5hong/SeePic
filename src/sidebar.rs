@@ -133,8 +133,17 @@ fn list_subdirs(dir: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// 顶部「快速访问」：主目录 / 桌面 / 下载 / 图片。
-fn quick_access(lang: Lang) -> Vec<(String, PathBuf)> {
+/// 侧边栏一帧内产生的动作
+#[derive(Default)]
+pub struct SidebarResult {
+    /// 点击目录行 → 打开该目录
+    pub open: Option<PathBuf>,
+    /// 点击悬停加号 → 把该目录加入快速访问
+    pub add_quick: Option<PathBuf>,
+}
+
+/// 顶部「快速访问」：主目录 / 桌面 / 下载 / 图片 + 用户手动添加的目录。
+fn quick_access(lang: Lang, extra: &[PathBuf]) -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = Vec::new();
     if let Some(dirs) = directories::UserDirs::new() {
         let mut add = |label: &str, p: Option<&Path>| {
@@ -148,6 +157,11 @@ fn quick_access(lang: Lang) -> Vec<(String, PathBuf)> {
         add(lang.tr(K::SidebarDesktop), dirs.desktop_dir());
         add(lang.tr(K::SidebarDownloads), dirs.download_dir());
         add(lang.tr(K::SidebarPictures), dirs.picture_dir());
+    }
+    for p in extra {
+        if p.is_dir() && !out.iter().any(|(_, q)| same_path(q, p)) {
+            out.push((display_name(p, lang), p.clone()));
+        }
     }
     out
 }
@@ -167,21 +181,24 @@ fn section_title(ui: &mut Ui, text: &str, pal: &Palette) {
 }
 
 /// 渲染左侧目录树：快速访问 + 此电脑（完整层级树）。
-/// 返回被点击要打开的目录。
 pub fn render(
     ui: &mut Ui,
     state: &mut SidebarState,
     current: &Path,
+    extra_quick: &[PathBuf],
     lang: Lang,
     pal: &Palette,
-) -> Option<PathBuf> {
+) -> SidebarResult {
     state.reveal(current);
-    let mut opened: Option<PathBuf> = None;
+    let mut result = SidebarResult::default();
 
+    let quick_items = quick_access(lang, extra_quick);
     section_title(ui, lang.tr(K::SidebarQuickAccess), pal);
-    for (label, path) in quick_access(lang) {
-        render_quick_row(ui, &label, &path, current, &mut opened, pal);
+    for (label, path) in &quick_items {
+        render_quick_row(ui, label, path, current, &mut result, pal);
     }
+    // 树节点悬停时：若目录已在快速访问中则不显示加号
+    let quick_paths: Vec<PathBuf> = quick_items.iter().map(|(_, p)| p.clone()).collect();
 
     section_title(ui, lang.tr(K::SidebarThisPc), pal);
     ui.separator();
@@ -203,13 +220,23 @@ pub fn render(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             for root in &ordered {
-                render_node(ui, state, root, 0, current, &mut opened, lang, pal);
+                render_node(
+                    ui,
+                    state,
+                    root,
+                    0,
+                    current,
+                    &quick_paths,
+                    &mut result,
+                    lang,
+                    pal,
+                );
             }
         });
 
     // 定位请求只生效一次，之后允许用户自由滚动
     state.scroll_pending = false;
-    opened
+    result
 }
 
 fn render_quick_row(
@@ -217,7 +244,7 @@ fn render_quick_row(
     label: &str,
     path: &Path,
     current: &Path,
-    opened: &mut Option<PathBuf>,
+    result: &mut SidebarResult,
     pal: &Palette,
 ) {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
@@ -235,7 +262,7 @@ fn render_quick_row(
     );
 
     if response.clicked() {
-        *opened = Some(path.to_path_buf());
+        result.open = Some(path.to_path_buf());
     }
 }
 
@@ -247,15 +274,35 @@ fn render_node(
     dir: &Path,
     depth: u32,
     current: &Path,
-    opened: &mut Option<PathBuf>,
+    quick_paths: &[PathBuf],
+    result: &mut SidebarResult,
     lang: Lang,
     pal: &Palette,
 ) {
-    let (children, is_expanded) =
-        render_tree_row(ui, state, dir, depth, current, opened, lang, pal);
+    let (children, is_expanded) = render_tree_row(
+        ui,
+        state,
+        dir,
+        depth,
+        current,
+        quick_paths,
+        result,
+        lang,
+        pal,
+    );
     if is_expanded {
         for child in children {
-            render_node(ui, state, &child, depth + 1, current, opened, lang, pal);
+            render_node(
+                ui,
+                state,
+                &child,
+                depth + 1,
+                current,
+                quick_paths,
+                result,
+                lang,
+                pal,
+            );
         }
     }
 }
@@ -268,7 +315,8 @@ fn render_tree_row(
     dir: &Path,
     depth: u32,
     current: &Path,
-    opened: &mut Option<PathBuf>,
+    quick_paths: &[PathBuf],
+    result: &mut SidebarResult,
     lang: Lang,
     pal: &Palette,
 ) -> (Vec<PathBuf>, bool) {
@@ -278,9 +326,32 @@ fn render_tree_row(
     let has_children = !children.is_empty();
     let is_expanded = state.expanded.get(&key).copied().unwrap_or(false);
     let selected = same_path(dir, current);
+    let in_quick = quick_paths.iter().any(|q| same_path(q, dir));
 
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
-    paint_row_bg(ui, rect, response.hovered(), selected, pal);
+
+    // 悬停时在行尾显示「+」按钮；已在快速访问中的目录不显示
+    let plus_rect = Rect::from_center_size(
+        pos2(rect.max.x - 15.0, rect.center().y),
+        vec2(16.0, 16.0),
+    );
+    let plus_response = if in_quick {
+        None
+    } else {
+        Some(
+            ui.interact(
+                plus_rect,
+                ui.id().with(("sidebar_quick_add", &key)),
+                Sense::click(),
+            )
+            .on_hover_text(lang.tr(K::SidebarAddQuickAccess)),
+        )
+    };
+    let row_hovered = response.hovered()
+        || plus_response
+            .as_ref()
+            .map_or(false, |r| r.hovered() || r.clicked());
+    paint_row_bg(ui, rect, row_hovered, selected, pal);
 
     // 层级引导线（类似 Windows 树的竖向连线）
     let line_x0 = rect.min.x + 4.0;
@@ -312,21 +383,53 @@ fn render_tree_row(
         selected,
         pal,
     );
-    ui.painter().text(
-        pos2(base_x + 40.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        display_name(dir, lang),
-        FontId::proportional(13.0),
-        text_color(selected, response.hovered(), pal),
-    );
+    let label = display_name(dir, lang);
+    let text_x = base_x + 40.0;
+    if in_quick {
+        ui.painter().text(
+            pos2(text_x, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(13.0),
+            text_color(selected, row_hovered, pal),
+        );
+    } else {
+        // 右侧预留加号位置，避免长目录名被加号覆盖
+        let text_clip = Rect::from_min_max(
+            pos2(rect.min.x, rect.min.y),
+            pos2(rect.max.x - 26.0, rect.max.y),
+        );
+        ui.painter().with_clip_rect(text_clip).text(
+            pos2(text_x, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(13.0),
+            text_color(selected, row_hovered, pal),
+        );
+        if row_hovered {
+            draw_plus_button(
+                ui,
+                plus_rect,
+                plus_response
+                    .as_ref()
+                    .map_or(false, |r| r.hovered()),
+                pal,
+            );
+        }
+    }
 
-    if response.clicked() {
+    let plus_clicked = plus_response
+        .as_ref()
+        .map_or(false, |r| r.clicked());
+    if plus_clicked {
+        result.add_quick = Some(dir.to_path_buf());
+    } else if response.clicked() {
         let pos = response.interact_pointer_pos().unwrap_or_default();
         if arrow_rect.contains(pos) && has_children {
             let entry = state.expanded.entry(key.clone()).or_insert(false);
             *entry = !*entry;
         } else {
-            *opened = Some(dir.to_path_buf());
+            result.open = Some(dir.to_path_buf());
             if has_children && !is_expanded {
                 state.expanded.insert(key.clone(), true);
             }
@@ -339,6 +442,31 @@ fn render_tree_row(
     }
 
     (children, is_expanded)
+}
+
+/// 手绘「+」按钮（圆形底 + 两条线），避免字体缺字形。
+fn draw_plus_button(ui: &Ui, rect: Rect, hovered: bool, pal: &Palette) {
+    let center = rect.center();
+    let bg = if hovered {
+        pal.accent
+    } else {
+        pal.accent.gamma_multiply(0.82)
+    };
+    let painter = ui.painter();
+    painter.circle_filled(center, 6.5, bg);
+    let arm = 3.2;
+    let stroke = Stroke::new(1.6_f32, pal.accent_text);
+    painter.line_segment(
+        [pos2(center.x - arm, center.y), pos2(center.x + arm, center.y)],
+        stroke,
+    );
+    painter.line_segment(
+        [pos2(center.x, center.y - arm), pos2(center.x, center.y + arm)],
+        stroke,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
 }
 
 /// 用多边形画三角，不依赖字体字形。
