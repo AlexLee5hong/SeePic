@@ -13,7 +13,8 @@ Current version: **0.4.0**.
 - **Two views** — a responsive thumbnail wall (default) and a single-image view. `Enter` toggles between them, `Esc` returns to the wall.
 - **Windows Explorer-style directory tree** in the left sidebar (`[`): fixed drive roots, expand/collapse arrows, hierarchy guide lines, current folder highlighted and auto-revealed, plus Quick Access shortcuts. Subfolders are loaded lazily.
 - **Folder navigation & sorting** — choose what happens at the first/last image (stop, loop in the current folder, or jump to the next/previous folder that contains images) and sort by name, modification time, or file size.
-- **Fast decoding** — JPEGs are decoded at reduced resolution with zune-jpeg's scaled IDCT, so a 6000×4000 photo is only decoded at the size you actually see. Thumbnails are LRU-cached.
+- **Fast decoding** — JPEGs are decoded at reduced resolution with zune-jpeg's scaled IDCT, so a 6000×4000 photo is only decoded at the size you actually see.
+- **Smart thumbnails (qimgv-style)** — a background worker pool generates thumbnails in parallel with visible items first, scroll-direction aware ordering and delayed off-screen preloading; thumbnails are saved to a disk cache (PNG with source mtime/size validation) so reopening a folder loads them directly instead of regenerating, and the in-memory texture cache is LRU-bounded.
 - **Scaling & zoom quality** — nearest-neighbor / bilinear / bicubic / Lanczos3 resampling, smooth upscaling, mipmaps for smooth downscaling, and relative or absolute zoom steps.
 - **Thumbnail panel & wall** — panel can sit at the bottom, top, left, or right; crop thumbnails to fill; adjustable wall thumbnail size; configurable thumbnail texture cache (32–1024 entries).
 - **Appearance** — dark or light theme, custom accent color, 80–150% interface scale, and a checkerboard background behind transparent images.
@@ -122,7 +123,7 @@ Editing keys are ignored on the thumbnail wall.
 | **Appearance** | Dark/light theme, accent color, checkerboard for transparent images, interface scale (80–150%) |
 | **Scaling & zoom** | Scaling filter, smooth upscaling, mipmaps, zoom step, relative vs. absolute zoom |
 | **Controls** | Mouse wheel behavior, rebindable shortcut table with key capture, conflict messages, reset shortcuts |
-| **Advanced** | JPEG save quality (1–100), confirmation before moving to Recycle Bin / permanent delete, thumbnail cache capacity, reset all settings |
+| **Advanced** | JPEG save quality (1–100), confirmation before moving to Recycle Bin / permanent delete, thumbnail memory cache capacity, disk cache toggle, worker thread count, reset all settings |
 | **About** | Version, license, project link |
 
 ## Configuration
@@ -162,7 +163,9 @@ Settings are stored as JSON in the platform config directory — for example `%A
   "jpeg_quality": 95,
   "confirm_trash": true,
   "confirm_delete": true,
-  "thumb_cache_size": 240
+  "thumb_cache_size": 240,
+  "thumb_disk_cache": true,
+  "thumb_threads": 4
 }
 ```
 
@@ -178,7 +181,9 @@ Settings are stored as JSON in the platform config directory — for example `%A
 - `scale_filter` (`nearest` / `bilinear` / `bicubic` / `lanczos3`), `smooth_upscaling`, `mipmaps`, `zoom_step` (0.05–1.0), `zoom_absolute`.
 - `wheel_zooms` — `false`: wheel navigates, `Ctrl`+wheel zooms; `true`: wheel zooms, `Ctrl`+wheel navigates.
 - `shortcuts` — optional overrides keyed by stable action id, e.g. `{"next_image": "N", "toggle_sidebar": "Ctrl+B"}`. Unlisted actions use their defaults; invalid, reserved, or conflicting overrides are discarded on load.
-- `jpeg_quality` (1–100), `confirm_trash`, `confirm_delete`, `thumb_cache_size` (32–1024).
+- `jpeg_quality` (1–100), `confirm_trash`, `confirm_delete`, `thumb_cache_size` (32–1024), `thumb_disk_cache` (save thumbnails to the disk cache), `thumb_threads` (1–16 background workers).
+
+The thumbnail disk cache lives in the platform cache directory, e.g. `%LOCALAPPDATA%\SeePic\cache\thumbnails` on Windows or `~/.cache/seepic/thumbnails` on Linux. Cache entries are keyed by source path and thumbnail size bucket; the source modification time and file size are embedded in each PNG so edited images are regenerated automatically. The folder can be deleted at any time.
 
 Older config files written by previous versions are read as-is: missing fields get their defaults, and out-of-range values are clamped.
 
@@ -195,7 +200,7 @@ src/theme.rs      Dark/light palettes, accent color and interface scale
 src/gallery.rs    Directory scan, sorting, sibling-folder navigation, shuffle order
 src/loader.rs     Background decoding thread and texture sampling options
 src/decode.rs     Scaled JPEG decode, EXIF orientation, scaling filters
-src/thumbs.rs     Thumbnail generation and LRU cache
+src/thumbs.rs     Thumbnail worker pool, scheduling, disk cache and LRU texture cache
 src/sidebar.rs    Localized directory tree
 src/config.rs     JSON config persistence, defaults, clamping and migration
 assets/           Embedded font subset and Iris Frame icon (seepic.ico / .png / .svg / .rc)

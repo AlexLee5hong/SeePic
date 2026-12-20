@@ -1,13 +1,46 @@
+//! 缩略图生成与缓存（参考 qimgv 的策略）：
+//! - 后台线程池并行解码，可见项优先，按滚动方向排序，空闲后预加载视口前后区域
+//! - 磁盘缓存（PNG）：缓存键 = 路径 + 目标尺寸的稳定哈希；文件内嵌源文件 mtime/大小，
+//!   源文件修改后自动失效重建，未修改时跨启动直接读取，不再重新解码原图
+//! - 内存 LRU 纹理缓存控制显存/内存上限
+
 use crate::decode;
 use egui::TextureHandle;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::UNIX_EPOCH;
 
-/// 后台解码出的缩略图像素
+/// 视口前后预加载区域（逻辑像素，与 qimgv 的 offscreenPreloadArea 同思路）
+pub const PRELOAD_MARGIN_PX: f32 = 1500.0;
+/// 滚动停止后延迟预加载的时间（秒），避免快速滚动时做无用功
+pub const PRELOAD_DELAY_SECS: f64 = 0.15;
+
+/// 缩略图缓存键：同一张图在不同显示尺寸下使用不同的缩略图档位
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ThumbKey {
+    pub path: PathBuf,
+    pub size: u32,
+}
+
+/// 一帧内某个视图（图片墙或缩略图面板）对缩略图的请求：
+/// `visible` 按绘制/滚动方向排好优先级，`preload` 为视口外预加载项
+pub struct ThumbWant {
+    pub size: u32,
+    pub visible: Vec<PathBuf>,
+    pub preload: Vec<PathBuf>,
+}
+
+/// 后台解码/读取出的缩略图像素
 struct ThumbPixels {
-    path: PathBuf,
+    key: ThumbKey,
+    /// 生成时源文件的时间戳与大小，用于丢弃已过期（文件刚被修改）的结果
+    stamp: (u128, u64),
     width: u32,
     height: u32,
     pixels: Vec<u8>, // RGBA
@@ -15,69 +48,470 @@ struct ThumbPixels {
 
 enum ThumbEvent {
     Done(ThumbPixels),
-    Err(PathBuf),
+    Err(ThumbKey),
 }
 
-/// 缩略图缓存：后台线程解码，UI 线程分配纹理，LRU 淘汰控制内存上限
+/// 把逻辑显示尺寸（乘以 DPI 缩放）映射到离散的缩略图像素档位。
+/// 小缩略图用更小的档位（更快、更省内存/磁盘），大图墙在高 DPI 下自动用更大档位保持清晰。
+pub fn thumb_pixel_size(display_size: f32, pixels_per_point: f32) -> u32 {
+    let need = (display_size * pixels_per_point).ceil().max(1.0) as u32;
+    const BUCKETS: [u32; 6] = [128, 192, 256, 384, 512, 768];
+    for b in BUCKETS {
+        if need <= b {
+            return b;
+        }
+    }
+    *BUCKETS.last().unwrap()
+}
+
+// ───────────────────────────── 磁盘缓存 ─────────────────────────────
+
+struct DiskCache {
+    dir: Option<PathBuf>,
+    enabled: AtomicBool,
+}
+
+impl DiskCache {
+    fn new(enabled: bool) -> Self {
+        let dir = directories::ProjectDirs::from("", "", "SeePic")
+            .map(|p| p.cache_dir().join("thumbnails"));
+        Self {
+            dir,
+            enabled: AtomicBool::new(enabled),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    fn set_enabled(&self, on: bool) {
+        self.enabled.store(on, Ordering::Relaxed);
+    }
+
+    fn file_path(&self, key: &ThumbKey) -> Option<PathBuf> {
+        let dir = self.dir.as_ref()?;
+        Some(dir.join(format!("{}.png", thumb_id(key))))
+    }
+}
+
+/// 稳定、跨平台的 128 位 FNV-1a 缓存键哈希（作用等同 qimgv 的 MD5）。
+fn thumb_id(key: &ThumbKey) -> String {
+    let mut h: u128 = 0x6c62272e07bb014262b821756295c58d;
+    const PRIME: u128 = 0x0000000001000000000000000000013B;
+    let mix = |h: &mut u128, bytes: &[u8]| {
+        for b in bytes {
+            *h ^= *b as u128;
+            *h = h.wrapping_mul(PRIME);
+        }
+    };
+    mix(&mut h, b"seepic-thumb-v1|");
+    hash_os_str(&key.path, &mut h, &mix);
+    mix(&mut h, b"|");
+    mix(&mut h, key.size.to_string().as_bytes());
+    format!("{h:032x}")
+}
+
+#[cfg(windows)]
+fn hash_os_str<F: Fn(&mut u128, &[u8])>(path: &Path, h: &mut u128, mix: &F) {
+    use std::os::windows::ffi::OsStrExt;
+    for unit in path.as_os_str().encode_wide() {
+        mix(h, &unit.to_le_bytes());
+    }
+}
+
+#[cfg(not(windows))]
+fn hash_os_str<F: Fn(&mut u128, &[u8])>(path: &Path, h: &mut u128, mix: &F) {
+    mix(h, path.as_os_str().as_encoded_bytes());
+}
+
+/// 源文件的 (修改时间毫秒, 文件大小)，用于校验缓存是否过期
+fn file_stamp(path: &Path) -> Option<(u128, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_millis();
+    Some((mtime, meta.len()))
+}
+
+fn unique_suffix() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}_{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn to_rgba8(data: &[u8], color: png::ColorType, w: u32, h: u32) -> Option<Vec<u8>> {
+    let n = (w as usize).checked_mul(h as usize)?;
+    match color {
+        png::ColorType::Rgba => {
+            let need = n.checked_mul(4)?;
+            if data.len() < need {
+                return None;
+            }
+            Some(data[..need].to_vec())
+        }
+        png::ColorType::Rgb => {
+            let need = n.checked_mul(3)?;
+            if data.len() < need {
+                return None;
+            }
+            let mut out = Vec::with_capacity(n * 4);
+            for px in data[..need].chunks_exact(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// 读取磁盘缓存的缩略图；仅当内嵌的源文件时间戳与大小都匹配时才采用
+fn read_cached_thumb(cache_path: &Path, stamp: (u128, u64)) -> Option<(u32, u32, Vec<u8>)> {
+    let file = fs::File::open(cache_path).ok()?;
+    let mut decoder = png::Decoder::new(BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    {
+        let info = reader.info();
+        if info.width == 0 || info.height == 0 || info.width > 4096 || info.height > 4096 {
+            return None;
+        }
+        let find = |key: &str| {
+            info.uncompressed_latin1_text
+                .iter()
+                .find(|t| t.keyword == key)
+                .map(|t| t.text.as_str())
+        };
+        let stored_mtime = find("lastModified")?.parse::<u128>().ok()?;
+        if stored_mtime != stamp.0 {
+            return None;
+        }
+        if let Some(stored_size) = find("fileSize").and_then(|s| s.parse::<u64>().ok()) {
+            if stored_size != stamp.1 {
+                return None;
+            }
+        }
+    }
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let out = reader.next_frame(&mut buf).ok()?;
+    let rgba = to_rgba8(&buf[..out.buffer_size()], out.color_type, out.width, out.height)?;
+    Some((out.width, out.height, rgba))
+}
+
+/// 写入磁盘缓存（先写临时文件再原子替换；不透明缩略图按 RGB 存以减小体积）
+fn write_cached_thumb(
+    cache_path: &Path,
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    stamp: (u128, u64),
+) -> Option<()> {
+    let dir = cache_path.parent()?;
+    fs::create_dir_all(dir).ok()?;
+    let opaque = rgba.chunks_exact(4).all(|p| p[3] == 255);
+    let rgb: Vec<u8>;
+    let (color, bytes): (png::ColorType, &[u8]) = if opaque {
+        rgb = rgba
+            .chunks_exact(4)
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
+        (png::ColorType::Rgb, &rgb)
+    } else {
+        (png::ColorType::Rgba, rgba)
+    };
+    let tmp = cache_path.with_extension(format!("tmp_{}", unique_suffix()));
+    let res = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let file = fs::File::create(&tmp)?;
+        let mut enc = png::Encoder::new(BufWriter::new(file), w, h);
+        enc.set_color(color);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        enc.add_text_chunk("lastModified".to_string(), stamp.0.to_string())?;
+        enc.add_text_chunk("fileSize".to_string(), stamp.1.to_string())?;
+        let mut writer = enc.write_header()?;
+        writer.write_image_data(bytes)?;
+        writer.finish()?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return None;
+    }
+    if fs::rename(&tmp, cache_path).is_err() {
+        // Windows 上目标已存在时 rename 可能失败：删除旧文件后重试
+        let _ = fs::remove_file(cache_path);
+        if fs::rename(&tmp, cache_path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn load_or_generate(key: &ThumbKey, disk: &DiskCache) -> Option<ThumbPixels> {
+    let stamp = file_stamp(&key.path)?;
+    let cache_path = if disk.enabled() {
+        disk.file_path(key)
+    } else {
+        None
+    };
+    if let Some(cp) = &cache_path {
+        if let Some((width, height, pixels)) = read_cached_thumb(cp, stamp) {
+            return Some(ThumbPixels {
+                key: key.clone(),
+                stamp,
+                width,
+                height,
+                pixels,
+            });
+        }
+    }
+    let (width, height, orig_w, orig_h, pixels) =
+        decode::decode_thumbnail_rgba(&key.path, key.size)?;
+    // 只有原图大于缩略图时才值得落盘（与 qimgv 相同）
+    if let Some(cp) = &cache_path {
+        if orig_w > key.size || orig_h > key.size {
+            // 解码期间源文件被修改，则不要写入过期缓存
+            if file_stamp(&key.path) == Some(stamp) {
+                let _ = write_cached_thumb(cp, width, height, &pixels, stamp);
+            }
+        }
+    }
+    Some(ThumbPixels {
+        key: key.clone(),
+        stamp,
+        width,
+        height,
+        pixels,
+    })
+}
+
+// ───────────────────────────── 后台线程池 ─────────────────────────────
+
+struct PoolState {
+    generation: u64,
+    queue: VecDeque<ThumbKey>,
+    /// 正在处理（或结果尚未被 UI 取走）的键，避免重复入队
+    running: HashSet<ThumbKey>,
+}
+
+struct Shared {
+    state: Mutex<PoolState>,
+    cv: Condvar,
+}
+
+fn worker_loop(
+    shared: Arc<Shared>,
+    disk: Arc<DiskCache>,
+    tx: Sender<ThumbEvent>,
+    generation: u64,
+) {
+    loop {
+        let key = {
+            let mut st = match shared.state.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            loop {
+                if st.generation != generation {
+                    return;
+                }
+                if let Some(k) = st.queue.pop_front() {
+                    st.running.insert(k.clone());
+                    break k;
+                }
+                st = match shared.cv.wait(st) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+        };
+        // 解码器遇到损坏文件时可能 panic：兜底为失败结果，避免工作线程退出或键永久卡在 running 中
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            load_or_generate(&key, &disk)
+        }));
+        let event = match result {
+            Ok(Some(pixels)) => ThumbEvent::Done(pixels),
+            _ => ThumbEvent::Err(key),
+        };
+        if tx.send(event).is_err() {
+            return;
+        }
+    }
+}
+
+/// 根据各视图请求规划待生成队列：全部可见项优先（保持传入顺序），
+/// 其次是预加载项；跳过已缓存、已失败和正在处理的键。
+fn plan_queue(
+    wants: &[ThumbWant],
+    cache: &HashMap<ThumbKey, TextureHandle>,
+    failed: &HashSet<ThumbKey>,
+    running: &HashSet<ThumbKey>,
+) -> VecDeque<ThumbKey> {
+    let mut desired: VecDeque<ThumbKey> = VecDeque::new();
+    let mut seen: HashSet<ThumbKey> = HashSet::new();
+    let mut push = |key: ThumbKey| {
+        if cache.contains_key(&key) || failed.contains(&key) || running.contains(&key) {
+            return;
+        }
+        if seen.insert(key.clone()) {
+            desired.push_back(key);
+        }
+    };
+    for want in wants {
+        for path in &want.visible {
+            push(ThumbKey {
+                path: path.clone(),
+                size: want.size,
+            });
+        }
+    }
+    for want in wants {
+        for path in &want.preload {
+            push(ThumbKey {
+                path: path.clone(),
+                size: want.size,
+            });
+        }
+    }
+    desired
+}
+
+fn spawn_workers(
+    shared: &Arc<Shared>,
+    disk: &Arc<DiskCache>,
+    tx: &Sender<ThumbEvent>,
+    generation: u64,
+    count: usize,
+) {
+    for _ in 0..count {
+        let shared = Arc::clone(shared);
+        let disk = Arc::clone(disk);
+        let tx = tx.clone();
+        thread::spawn(move || worker_loop(shared, disk, tx, generation));
+    }
+}
+
+/// 缩略图缓存：后台线程池生成/读取，UI 线程分配纹理，LRU 淘汰控制内存上限
 pub struct ThumbCache {
-    tx: Sender<PathBuf>,
+    shared: Arc<Shared>,
+    disk: Arc<DiskCache>,
+    tx: Sender<ThumbEvent>,
     rx: Receiver<ThumbEvent>,
-    cache: HashMap<PathBuf, TextureHandle>,
+    cache: HashMap<ThumbKey, TextureHandle>,
     /// LRU 顺序（最近使用在尾部）
-    order: VecDeque<PathBuf>,
-    /// 正在请求中的路径，避免重复入队
-    inflight: HashMap<PathBuf, ()>,
+    order: VecDeque<ThumbKey>,
+    /// 解码失败的键（避免每帧重复尝试）
+    failed: HashSet<ThumbKey>,
     /// 缓存上限（可在设置中调整）
     max_cache: usize,
 }
 
 impl ThumbCache {
-    pub fn with_capacity(max_cache: usize) -> Self {
+    pub fn new(max_cache: usize, threads: usize, disk_enabled: bool) -> Self {
         let max_cache = max_cache.max(8);
-        let (req_tx, req_rx): (Sender<PathBuf>, Receiver<PathBuf>) = mpsc::channel();
-        let (ev_tx, ev_rx): (Sender<ThumbEvent>, Receiver<ThumbEvent>) = mpsc::channel();
-        thread::spawn(move || {
-            for path in req_rx {
-                let event = match generate_thumb_pixels(&path) {
-                    Some(pixels) => ThumbEvent::Done(pixels),
-                    None => ThumbEvent::Err(path),
-                };
-                if ev_tx.send(event).is_err() {
-                    break;
-                }
-            }
+        let threads = threads.clamp(1, 16);
+        let shared = Arc::new(Shared {
+            state: Mutex::new(PoolState {
+                generation: 1,
+                queue: VecDeque::new(),
+                running: HashSet::new(),
+            }),
+            cv: Condvar::new(),
         });
+        let disk = Arc::new(DiskCache::new(disk_enabled));
+        let (tx, rx) = mpsc::channel();
+        spawn_workers(&shared, &disk, &tx, 1, threads);
         Self {
-            tx: req_tx,
-            rx: ev_rx,
+            shared,
+            disk,
+            tx,
+            rx,
             cache: HashMap::new(),
             order: VecDeque::new(),
-            inflight: HashMap::new(),
+            failed: HashSet::new(),
             max_cache,
         }
     }
 
-    /// 调整缓存上限（立即按 LRU 淘汰超出部分）
+    /// 调整内存缓存上限（立即按 LRU 淘汰超出部分）
     pub fn set_capacity(&mut self, max_cache: usize) {
         self.max_cache = max_cache.max(8);
         self.evict_if_needed();
     }
 
-    /// 请求生成缩略图（若未缓存且不在队列中）
-    pub fn request(&mut self, path: &Path) {
-        if self.cache.contains_key(path) || self.inflight.contains_key(path) {
-            return;
+    /// 调整后台线程数（立即生效；旧线程处理完手头任务后退出）
+    pub fn set_thread_count(&mut self, threads: usize) {
+        let threads = threads.clamp(1, 16);
+        let generation = match self.shared.state.lock() {
+            Ok(mut st) => {
+                st.generation += 1;
+                st.generation
+            }
+            Err(_) => return,
+        };
+        self.shared.cv.notify_all();
+        spawn_workers(&self.shared, &self.disk, &self.tx, generation, threads);
+    }
+
+    /// 开关磁盘缓存（关闭后不再读写磁盘，已缓存的磁盘文件保留）
+    pub fn set_disk_cache(&mut self, enabled: bool) {
+        self.disk.set_enabled(enabled);
+    }
+
+    /// 更新当前各视图需要的缩略图（图片墙 / 缩略图面板可同时存在）。
+    /// 先收集所有可见项（按传入顺序即优先级），再收集视口外预加载项；
+    /// 用新的优先队列替换尚未开始的任务（等价于 qimgv 的 clearTasks + 重新提交）。
+    pub fn set_wanted(&mut self, wants: &[ThumbWant]) {
+        let mut st = match self.shared.state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let desired = plan_queue(
+            wants,
+            &self.cache,
+            &self.failed,
+            &st.running,
+        );
+        if st.queue != desired {
+            st.queue = desired;
+            self.shared.cv.notify_all();
         }
-        self.inflight.insert(path.to_path_buf(), ());
-        let _ = self.tx.send(path.to_path_buf());
+    }
+
+    /// 取消尚未开始的任务（离开图片墙/面板视图时调用，避免后台继续解码不再可见的缩略图）
+    pub fn cancel_pending(&mut self) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.queue.clear();
+        }
     }
 
     /// UI 线程轮询：分配纹理并入缓存
     pub fn poll(&mut self, cc: eframe::egui::Context, options: egui::TextureOptions) {
         loop {
-            let event = self.rx.try_recv().ok();
+            let event = match self.rx.try_recv() {
+                Ok(e) => e,
+                Err(_) => return,
+            };
             match event {
-                Some(ThumbEvent::Done(pixels)) => {
+                ThumbEvent::Done(pixels) => {
+                    let key = pixels.key.clone();
+                    if let Ok(mut st) = self.shared.state.lock() {
+                        st.running.remove(&key);
+                    }
+                    if self.cache.contains_key(&key) {
+                        continue;
+                    }
+                    // 生成期间源文件被修改：丢弃过期结果，后续请求会按新内容重建
+                    if file_stamp(&key.path) != Some(pixels.stamp) {
+                        continue;
+                    }
                     // 零拷贝：缩略图解码结果全不透明，直接复用像素缓冲转成 ColorImage
                     let (color, _) = crate::loader::rgba_bytes_to_color_image(
                         pixels.width,
@@ -85,22 +519,20 @@ impl ThumbCache {
                         pixels.pixels,
                     );
                     let tex = cc.load_texture(
-                        &format!("thumb_{}", pixels.path.display()),
+                        &format!("thumb_{}_{}", key.size, key.path.display()),
                         color,
                         options,
                     );
-                    let existed = self.cache.contains_key(&pixels.path);
-                    self.cache.insert(pixels.path.clone(), tex);
-                    if !existed {
-                        self.order.push_back(pixels.path.clone());
-                        self.evict_if_needed();
+                    self.cache.insert(key.clone(), tex);
+                    self.order.push_back(key);
+                    self.evict_if_needed();
+                }
+                ThumbEvent::Err(key) => {
+                    if let Ok(mut st) = self.shared.state.lock() {
+                        st.running.remove(&key);
                     }
-                    self.inflight.remove(&pixels.path);
+                    self.failed.insert(key);
                 }
-                Some(ThumbEvent::Err(path)) => {
-                    self.inflight.remove(&path);
-                }
-                None => return,
             }
         }
     }
@@ -116,37 +548,274 @@ impl ThumbCache {
     }
 
     /// 取纹理并把该路径标记为最近使用
-    pub fn get_mut(&mut self, path: &Path) -> Option<&TextureHandle> {
-        if !self.cache.contains_key(path) {
+    pub fn get_mut(&mut self, path: &Path, size: u32) -> Option<&TextureHandle> {
+        let key = ThumbKey {
+            path: path.to_path_buf(),
+            size,
+        };
+        if !self.cache.contains_key(&key) {
             return None;
         }
-        if let Some(pos) = self.order.iter().position(|p| p == path) {
-            if let Some(p) = self.order.remove(pos) {
-                self.order.push_back(p);
+        if let Some(pos) = self.order.iter().position(|k| k == &key) {
+            if let Some(k) = self.order.remove(pos) {
+                self.order.push_back(k);
             }
         }
-        self.cache.get(path)
+        self.cache.get(&key)
+    }
+
+    /// 使某张图片的所有尺寸缩略图失效（图片被编辑/替换后调用）。
+    /// 已在后台处理中的旧任务结果会因文件时间戳不匹配而在 poll 中被丢弃。
+    pub fn invalidate(&mut self, path: &Path) {
+        self.cache.retain(|k, _| k.path != path);
+        self.order.retain(|k| k.path != path);
+        self.failed.retain(|k| k.path != path);
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.queue.retain(|k| k.path != path);
+        }
+    }
+
+    /// 清空失败记录（切换目录后允许重新尝试之前失败的文件）
+    pub fn clear_failed(&mut self) {
+        self.failed.clear();
     }
 
     /// 是否还有缩略图在后台生成中（用于持续请求重绘）
     pub fn has_inflight(&self) -> bool {
-        !self.inflight.is_empty()
+        match self.shared.state.lock() {
+            Ok(st) => !st.queue.is_empty() || !st.running.is_empty(),
+            Err(_) => false,
+        }
     }
 
-    /// 清空已缓存的纹理（纹理采样选项变化时调用，后台生成中的任务继续使用新选项入缓存）
+    /// 清空已缓存的纹理（纹理采样选项变化时调用，后台任务继续使用新选项入缓存）
     pub fn clear(&mut self) {
         self.cache.clear();
         self.order.clear();
     }
 }
 
-/// 后台解码：读取图片并缩放到 256px 以内，返回 RGBA 像素
-fn generate_thumb_pixels(path: &Path) -> Option<ThumbPixels> {
-    let (w, h, pixels) = decode::decode_thumbnail_rgba(path)?;
-    Some(ThumbPixels {
-        path: path.to_path_buf(),
-        width: w,
-        height: h,
-        pixels,
-    })
+impl Drop for ThumbCache {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.generation += 1;
+            st.queue.clear();
+        }
+        self.shared.cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("seepic_thumb_{tag}_{}.png", unique_suffix()))
+    }
+
+    #[test]
+    fn thumb_id_is_stable_and_size_sensitive() {
+        let a = ThumbKey {
+            path: PathBuf::from("C:/pics/a.jpg"),
+            size: 256,
+        };
+        let b = ThumbKey {
+            path: PathBuf::from("C:/pics/a.jpg"),
+            size: 384,
+        };
+        let c = ThumbKey {
+            path: PathBuf::from("C:/pics/b.jpg"),
+            size: 256,
+        };
+        assert_eq!(thumb_id(&a), thumb_id(&a.clone()));
+        assert_ne!(thumb_id(&a), thumb_id(&b));
+        assert_ne!(thumb_id(&a), thumb_id(&c));
+        assert_eq!(thumb_id(&a).len(), 32);
+    }
+
+    #[test]
+    fn pixel_buckets_scale_with_display_and_dpi() {
+        assert_eq!(thumb_pixel_size(120.0, 1.0), 128);
+        assert_eq!(thumb_pixel_size(180.0, 1.0), 192);
+        assert_eq!(thumb_pixel_size(180.0, 2.0), 384);
+        assert_eq!(thumb_pixel_size(320.0, 2.0), 768);
+        assert_eq!(thumb_pixel_size(2000.0, 1.0), 768);
+    }
+
+    #[test]
+    fn cached_thumb_round_trips_and_validates_stamp() {
+        let p = temp_path("roundtrip");
+        let w = 2;
+        let h = 2;
+        let rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let stamp = (123456789u128, 4321u64);
+        write_cached_thumb(&p, w, h, &rgba, stamp).expect("write");
+        let (rw, rh, out) = read_cached_thumb(&p, stamp).expect("read");
+        assert_eq!((rw, rh), (w, h));
+        assert_eq!(out, rgba);
+        // 源文件修改时间变化 → 缓存失效
+        assert!(read_cached_thumb(&p, (123456790u128, 4321u64)).is_none());
+        // 源文件大小变化 → 缓存失效
+        assert!(read_cached_thumb(&p, (123456789u128, 9999u64)).is_none());
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn disk_cache_round_trips_real_thumbnail() {
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test_images/test_1.png");
+        if !src.is_file() {
+            return;
+        }
+        let key = ThumbKey {
+            path: src,
+            size: 128,
+        };
+        let dir = std::env::temp_dir().join(format!("seepic_thumb_cache_{}", unique_suffix()));
+        let disk = DiskCache {
+            dir: Some(dir.clone()),
+            enabled: AtomicBool::new(true),
+        };
+        let first = load_or_generate(&key, &disk).expect("generate");
+        let cache_path = disk.file_path(&key).expect("cache path");
+        assert!(cache_path.is_file(), "cache file should be written");
+        let stamp = file_stamp(&key.path).expect("stamp");
+        let (w, h, px) = read_cached_thumb(&cache_path, stamp).expect("read cache");
+        assert_eq!((w, h), (first.width, first.height));
+        assert_eq!(px, first.pixels);
+        // 关闭磁盘缓存时不会命中旧文件（仍能正常生成）
+        disk.set_enabled(false);
+        let second = load_or_generate(&key, &disk).expect("generate without disk");
+        assert_eq!((second.width, second.height), (first.width, first.height));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn plan_keys(wants: &[ThumbWant]) -> Vec<(String, u32)> {
+        plan_queue(wants, &HashMap::new(), &HashSet::new(), &HashSet::new())
+            .iter()
+            .map(|k| (k.path.display().to_string(), k.size))
+            .collect()
+    }
+
+    #[test]
+    fn set_wanted_prioritizes_visible_then_preload_and_dedupes() {
+        let keys = plan_keys(&[ThumbWant {
+            size: 128,
+            visible: vec![PathBuf::from("v1.png"), PathBuf::from("v2.png")],
+            preload: vec![PathBuf::from("p1.png"), PathBuf::from("v1.png")],
+        }]);
+        assert_eq!(
+            keys,
+            vec![
+                ("v1.png".to_string(), 128),
+                ("v2.png".to_string(), 128),
+                ("p1.png".to_string(), 128),
+            ]
+        );
+        // 两个视图同时请求：先收集全部可见项，再收集预加载项
+        let keys = plan_keys(&[
+            ThumbWant {
+                size: 128,
+                visible: vec![PathBuf::from("a.png")],
+                preload: vec![PathBuf::from("a_pre.png")],
+            },
+            ThumbWant {
+                size: 256,
+                visible: vec![PathBuf::from("b.png")],
+                preload: vec![PathBuf::from("b_pre.png")],
+            },
+        ]);
+        assert_eq!(
+            keys,
+            vec![
+                ("a.png".to_string(), 128),
+                ("b.png".to_string(), 256),
+                ("a_pre.png".to_string(), 128),
+                ("b_pre.png".to_string(), 256),
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_queue_skips_failed_and_running_keys() {
+        let failed: HashSet<ThumbKey> = [ThumbKey {
+            path: PathBuf::from("bad.png"),
+            size: 128,
+        }]
+        .into_iter()
+        .collect();
+        let running: HashSet<ThumbKey> = [ThumbKey {
+            path: PathBuf::from("busy.png"),
+            size: 128,
+        }]
+        .into_iter()
+        .collect();
+        let wants = [ThumbWant {
+            size: 128,
+            visible: vec![
+                PathBuf::from("bad.png"),
+                PathBuf::from("busy.png"),
+                PathBuf::from("ok.png"),
+            ],
+            preload: vec![],
+        }];
+        let keys = plan_queue(&wants, &HashMap::new(), &failed, &running);
+        let keys: Vec<String> = keys
+            .iter()
+            .map(|k| k.path.display().to_string())
+            .collect();
+        assert_eq!(keys, vec!["ok.png".to_string()]);
+    }
+
+    #[test]
+    fn worker_thread_generates_thumbnail_and_persists_cache() {
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test_images/test_2.png");
+        if !src.is_file() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("seepic_thumb_pool_{}", unique_suffix()));
+        let cache = Arc::new(DiskCache {
+            dir: Some(dir.clone()),
+            enabled: AtomicBool::new(true),
+        });
+        let key = ThumbKey {
+            path: src,
+            size: 128,
+        };
+        let stamp = file_stamp(&key.path).expect("stamp");
+        let cache_path = cache.file_path(&key).expect("cache path");
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(PoolState {
+                generation: 1,
+                queue: VecDeque::from([key.clone()]),
+                running: HashSet::new(),
+            }),
+            cv: Condvar::new(),
+        });
+        spawn_workers(&shared, &cache, &tx, 1, 2);
+        match rx.recv_timeout(std::time::Duration::from_secs(10)).expect("event") {
+            ThumbEvent::Done(pixels) => {
+                assert!(pixels.width <= 128 && pixels.height <= 128);
+                assert_eq!(pixels.pixels.len(), (pixels.width * pixels.height * 4) as usize);
+            }
+            ThumbEvent::Err(_) => panic!("thumbnail generation failed"),
+        }
+        assert!(cache_path.is_file(), "worker should write disk cache");
+        assert!(read_cached_thumb(&cache_path, stamp).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_thumb_preserves_alpha() {
+        let p = temp_path("alpha");
+        let rgba = vec![10, 20, 30, 128, 40, 50, 60, 255];
+        let stamp = (1u128, 2u64);
+        write_cached_thumb(&p, 2, 1, &rgba, stamp).expect("write");
+        let (w, h, out) = read_cached_thumb(&p, stamp).expect("read");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(out, rgba);
+        let _ = fs::remove_file(&p);
+    }
 }

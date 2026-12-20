@@ -13,6 +13,7 @@ image = { version = "0.25", default-features = false, features = [
 ] }
 zune-jpeg = { version = "0.5", default-features = false, features = ["x86", "std"] }
 zune-core = "0.5"
+png = "0.18"
 kamadak-exif = "0.6"
 rfd = "0.15"
 trash = "5"

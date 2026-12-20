@@ -20,11 +20,6 @@ use zune_jpeg::JpegDecoder;
 /// 照片/截图基本按原分辨率（或最接近的高档位）进纹理，全屏 1:1 或靠 GPU mipmap
 /// 平滑缩小，和 qimgv 观感一致；8192 也低于所有桌面 GPU 的 MAX_TEXTURE_SIZE（≥16384 或 8192）。
 pub const MAX_DISPLAY_SIDE: u32 = 8192;
-/// 缩略图解码时的目标最长边（2× 缩略图尺寸，保证二次缩放质量）
-const THUMB_DECODE_SIDE: u32 = 512;
-/// 缩略图最终尺寸
-pub const THUMB_SIZE: u32 = 256;
-
 /// 按输出从小到大的缩放档位
 const SCALES: &[JpegScale] = &[
     JpegScale::Eighth,
@@ -141,8 +136,10 @@ pub fn decode_for_display(
     Ok((w, h, ow, oh, rgba.into_raw()))
 }
 
-/// 缩略图解码：返回不超过 THUMB_SIZE 的 RGBA 像素
-pub fn decode_thumbnail_rgba(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+/// 缩略图解码：返回 (缩略图宽, 缩略图高, 原图宽, 原图高, RGBA 像素)，最长边不超过 `size`。
+/// `size` 由显示尺寸与 DPI 决定（见 `thumbs::thumb_pixel_size`）。
+pub fn decode_thumbnail_rgba(path: &Path, size: u32) -> Option<(u32, u32, u32, u32, Vec<u8>)> {
+    let size = size.clamp(32, 2048);
     let orientation = std::fs::File::open(path)
         .ok()
         .and_then(|file| {
@@ -155,28 +152,45 @@ pub fn decode_thumbnail_rgba(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
                 .and_then(|field| field.value.get_uint(0))
         })
         .unwrap_or(1);
+    // JPEG 先按约 2× 目标尺寸做 reduced-IDCT，再平滑缩到目标尺寸，兼顾速度与质量
+    let decode_cap = size.saturating_mul(2).max(512);
     if is_jpeg_file(path) {
         if let Ok(bytes) = std::fs::read(path) {
-            if let Ok((w, h, _ow, _oh, mut px)) = decode_jpeg_rgba(&bytes, THUMB_DECODE_SIDE) {
+            if let Ok((w, h, ow, oh, mut px)) = decode_jpeg_rgba(&bytes, decode_cap) {
                 let (w, h) = apply_orientation_rgba(w, h, &mut px, orientation);
-                if w.max(h) <= THUMB_SIZE {
-                    return Some((w, h, px));
+                let (ow, oh) = if orientation >= 5 && orientation <= 8 {
+                    (oh, ow)
+                } else {
+                    (ow, oh)
+                };
+                if w.max(h) <= size {
+                    return Some((w, h, ow, oh, px));
                 }
                 let img = image::RgbaImage::from_raw(w, h, px)?;
-                let thumb = image::DynamicImage::ImageRgba8(img).thumbnail(THUMB_SIZE, THUMB_SIZE);
+                let thumb = image::DynamicImage::ImageRgba8(img).resize(
+                    size,
+                    size,
+                    image::imageops::FilterType::CatmullRom,
+                );
                 let rgba = thumb.into_rgba8();
                 let (tw, th) = rgba.dimensions();
-                return Some((tw, th, rgba.into_raw()));
+                return Some((tw, th, ow, oh, rgba.into_raw()));
             }
         }
     }
 
     let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
     let img = apply_orientation_dyn(reader.decode().ok()?, orientation);
-    let thumb = img.thumbnail(THUMB_SIZE, THUMB_SIZE);
+    let (ow, oh) = (img.width(), img.height());
+    let (ow, oh) = if orientation >= 5 && orientation <= 8 {
+        (oh, ow)
+    } else {
+        (ow, oh)
+    };
+    let thumb = img.thumbnail(size, size);
     let rgba = thumb.into_rgba8();
     let (w, h) = rgba.dimensions();
-    Some((w, h, rgba.into_raw()))
+    Some((w, h, ow, oh, rgba.into_raw()))
 }
 
 // ── 方向变换（直接操作 RGBA 原始字节，避免 DynamicImage 额外拷贝） ──
@@ -344,9 +358,13 @@ mod tests {
     #[test]
     fn thumbnail_decode_is_small() {
         let Some(p) = big_jpeg() else { return };
-        let (w, h, px) = decode_thumbnail_rgba(&p).expect("thumb");
+        let (w, h, ow, oh, px) = decode_thumbnail_rgba(&p, 256).expect("thumb");
         assert!(w <= 256 && h <= 256, "thumb too large: {w}x{h}");
         assert_eq!(px.len(), (w * h * 4) as usize);
+        assert!(ow >= w && oh >= h, "original dims should be preserved");
+        let (w2, h2, _, _, _) = decode_thumbnail_rgba(&p, 384).expect("thumb 384");
+        assert!(w2 <= 384 && h2 <= 384);
+        assert!(w2 >= w && h2 >= h, "larger bucket should yield larger thumb");
     }
 
     #[test]

@@ -846,6 +846,20 @@ fn advanced_page(ui: &mut Ui, lang: Lang, pal: &Palette, draft: &mut Config) {
             );
         });
         hint(ui, pal, lang.tr(K::PrefThumbCacheHint));
+        ui.checkbox(
+            &mut draft.thumb_disk_cache,
+            lang.tr(K::PrefThumbDiskCache),
+        );
+        hint(ui, pal, lang.tr(K::PrefThumbDiskCacheHint));
+        ui.horizontal(|ui| {
+            ui.label(lang.tr(K::PrefThumbThreads));
+            ui.add(
+                DragValue::new(&mut draft.thumb_threads)
+                    .range(1..=16)
+                    .speed(1.0),
+            );
+        });
+        hint(ui, pal, lang.tr(K::PrefThumbThreadsHint));
     });
 
     group(ui, pal, lang.tr(K::PrefAdvanced), |ui| {

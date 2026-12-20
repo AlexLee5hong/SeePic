@@ -2295,6 +2295,7 @@ dependencies = [
  "image",
  "kamadak-exif",
  "open",
+ "png",
  "rfd",
  "serde",
  "serde_json",

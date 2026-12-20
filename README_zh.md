@@ -13,7 +13,8 @@
 - **双视图** —— 自适应的图片墙（默认）与单图视图。`Enter` 在两者间切换，`Esc` 返回图片墙。
 - **Windows 资源管理器风格的左侧目录树**（`[` 显示/隐藏）：盘符根节点常驻、展开/收起箭头、层级引导线，当前目录高亮并自动定位，顶部含「快速访问」。子目录按需加载。
 - **文件夹导航与排序** —— 可选择到达首/尾图片时的行为（停在边界、在当前文件夹循环、跳到上一个/下一个含图片的文件夹），并按名称、修改时间或文件大小排序。
-- **快速解码** —— JPEG 使用 zune-jpeg 的缩放解码（reduced IDCT），6000×4000 的照片只按实际显示尺寸解码；缩略图使用 LRU 缓存。
+- **快速解码** —— JPEG 使用 zune-jpeg 的缩放解码（reduced IDCT），6000×4000 的照片只按实际显示尺寸解码。
+- **智能缩略图（qimgv 风格）** —— 后台线程池并行生成缩略图，可见项优先、按滚动方向排序、滚动停止后延迟预加载视口外区域；缩略图保存到硬盘缓存（PNG，内嵌源文件修改时间与大小用于校验），再次打开目录直接读取而无需重新生成；内存中的纹理缓存仍按 LRU 限制上限。
 - **缩放质量** —— 最近邻 / 双线性 / 双三次 / Lanczos3 重采样、平滑放大、mipmap 平滑缩小，以及相对或绝对缩放步长。
 - **缩略图面板与图片墙** —— 面板可置于底部、顶部、左侧或右侧；缩略图可裁剪填满；图片墙缩略图尺寸可调；缩略图纹理缓存数量可配置（32–1024）。
 - **外观** —— 深色/浅色主题、自定义强调色、80%–150% 界面缩放，透明图片下方可绘制棋盘格。
@@ -122,7 +123,7 @@ target\release\seepic.exe "C:\path\to\photos"
 | **外观** | 深色/浅色主题、强调色、透明图片棋盘格、界面缩放（80%–150%） |
 | **缩放** | 缩放滤波器、平滑放大、平滑缩小（mipmap）、缩放步长、相对/绝对步长 |
 | **控制** | 鼠标滚轮行为、可重绑定快捷键表（按键录入、冲突提示、恢复默认快捷键） |
-| **高级** | JPEG 保存质量（1–100）、移到回收站/永久删除前确认、缩略图缓存数量、恢复全部默认设置 |
+| **高级** | JPEG 保存质量（1–100）、移到回收站/永久删除前确认、缩略图内存缓存数量、硬盘缓存开关、生成线程数、恢复全部默认设置 |
 | **关于** | 版本、许可证、项目链接 |
 
 ## 配置
@@ -162,7 +163,9 @@ target\release\seepic.exe "C:\path\to\photos"
   "jpeg_quality": 95,
   "confirm_trash": true,
   "confirm_delete": true,
-  "thumb_cache_size": 240
+  "thumb_cache_size": 240,
+  "thumb_disk_cache": true,
+  "thumb_threads": 4
 }
 ```
 
@@ -178,7 +181,9 @@ target\release\seepic.exe "C:\path\to\photos"
 - `scale_filter`（`nearest` / `bilinear` / `bicubic` / `lanczos3`）、`smooth_upscaling`、`mipmaps`、`zoom_step`（0.05–1.0）、`zoom_absolute`。
 - `wheel_zooms` —— `false`：滚轮翻图、`Ctrl`+滚轮缩放；`true`：滚轮缩放、`Ctrl`+滚轮翻图。
 - `shortcuts` —— 可选的快捷键覆盖表，键为稳定动作 id，例如 `{"next_image": "N", "toggle_sidebar": "Ctrl+B"}`；未列出的动作使用默认键，无法解析、占用固定键或相互冲突的覆盖项会在加载时自动丢弃。
-- `jpeg_quality`（1–100）、`confirm_trash`、`confirm_delete`、`thumb_cache_size`（32–1024）。
+- `jpeg_quality`（1–100）、`confirm_trash`、`confirm_delete`、`thumb_cache_size`（32–1024）、`thumb_disk_cache`（是否将缩略图保存到硬盘缓存）、`thumb_threads`（后台生成线程数，1–16）。
+
+缩略图硬盘缓存位于平台的缓存目录，例如 Windows 的 `%LOCALAPPDATA%\SeePic\cache\thumbnails` 或 Linux 的 `~/.cache/seepic/thumbnails`。缓存键由源文件路径与缩略图尺寸档位组成，每个 PNG 内嵌源文件的修改时间与文件大小，源图被修改后会自动重新生成。该目录可随时手动删除。
 
 旧版本写入的配置文件可以直接读取：缺失的字段使用默认值，越界的数值会被修正到合法范围。
 
@@ -195,7 +200,7 @@ src/theme.rs     深色/浅色调色板、强调色与界面缩放
 src/gallery.rs   目录扫描、排序、相邻文件夹查找、随机播放顺序
 src/loader.rs    后台解码线程与纹理采样选项
 src/decode.rs    缩放解码 JPEG、EXIF 方向处理、缩放滤波器
-src/thumbs.rs    缩略图生成与 LRU 缓存
+src/thumbs.rs    缩略图线程池、调度、硬盘缓存与 LRU 纹理缓存
 src/sidebar.rs   多语言侧边目录树
 src/config.rs    JSON 配置持久化、默认值、范围修正与旧配置兼容
 assets/          嵌入字体子集、瞳框图标（seepic.ico / .png / .svg / .rc）

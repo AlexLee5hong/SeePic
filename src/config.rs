@@ -159,6 +159,10 @@ pub struct Config {
     pub confirm_delete: bool,
     /// 缩略图纹理缓存上限（张）
     pub thumb_cache_size: usize,
+    /// 是否把缩略图持久化到硬盘缓存
+    pub thumb_disk_cache: bool,
+    /// 缩略图后台生成线程数
+    pub thumb_threads: usize,
 }
 
 impl Default for Config {
@@ -209,6 +213,8 @@ impl Default for Config {
             confirm_trash: true,
             confirm_delete: true,
             thumb_cache_size: 240,
+            thumb_disk_cache: true,
+            thumb_threads: 4,
         }
     }
 }
@@ -245,6 +251,7 @@ impl Config {
         self.zoom_step = clamp_finite(self.zoom_step, 0.05, 1.0, 0.10);
         self.jpeg_quality = self.jpeg_quality.clamp(1, 100);
         self.thumb_cache_size = self.thumb_cache_size.clamp(32, 1024);
+        self.thumb_threads = self.thumb_threads.clamp(1, 16);
     }
 
     pub fn save(&self) {
@@ -333,6 +340,8 @@ mod tests {
         assert!(config.confirm_trash);
         assert!(config.confirm_delete);
         assert!(!config.wheel_zooms);
+        assert!(config.thumb_disk_cache);
+        assert_eq!(config.thumb_threads, 4);
     }
 
     #[test]
@@ -357,6 +366,7 @@ mod tests {
             zoom_step: 50.0,
             jpeg_quality: 0,
             thumb_cache_size: 0,
+            thumb_threads: 0,
             ..Config::default()
         };
         config.sanitize();
@@ -369,6 +379,7 @@ mod tests {
         assert_eq!(config.zoom_step, 1.0);
         assert_eq!(config.jpeg_quality, 1);
         assert_eq!(config.thumb_cache_size, 32);
+        assert_eq!(config.thumb_threads, 1);
     }
 
     #[test]

@@ -6,7 +6,9 @@ use crate::settings::{self, SettingsResult, SettingsUi};
 use crate::shortcuts::{self, Action};
 use crate::sidebar::SidebarState;
 use crate::theme::{self, Palette};
-use crate::thumbs::ThumbCache;
+use crate::thumbs::{
+    thumb_pixel_size, ThumbCache, ThumbWant, PRELOAD_DELAY_SECS, PRELOAD_MARGIN_PX,
+};
 use egui::*;
 use std::path::{Path, PathBuf};
 
@@ -109,6 +111,17 @@ pub struct App {
     viewport_rect: Rect,
     /// 图片墙视图下把当前选中缩略图滚动到可见区域
     wall_scroll_pending: bool,
+    /// 图片墙滚动位置与方向（用于可见优先排序和预加载）
+    wall_scroll_offset: Vec2,
+    wall_scroll_dir: f32,
+    /// 滚动停止后开始预加载的时间点（egui 时间，秒）
+    wall_preload_at: f64,
+    /// 缩略图面板滚动位置、方向与预加载时间点
+    panel_scroll_offset: Vec2,
+    panel_scroll_dir: f32,
+    panel_preload_at: f64,
+    /// 本帧各视图提交的缩略图请求（绘制结束后统一提交给后台线程池）
+    thumb_wants: Vec<ThumbWant>,
     /// 启动时是否已完成首帧初始化加载
     startup_done: bool,
 
@@ -141,7 +154,11 @@ impl App {
         } else {
             View::Wall
         };
-        let thumbs = ThumbCache::with_capacity(config.thumb_cache_size);
+        let thumbs = ThumbCache::new(
+            config.thumb_cache_size,
+            config.thumb_threads,
+            config.thumb_disk_cache,
+        );
 
         let mut app = Self {
             gallery,
@@ -192,6 +209,13 @@ impl App {
             cached_screen_size: Vec2::ZERO,
             viewport_rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0)),
             wall_scroll_pending: false,
+            wall_scroll_offset: Vec2::ZERO,
+            wall_scroll_dir: 0.0,
+            wall_preload_at: 0.0,
+            panel_scroll_offset: Vec2::ZERO,
+            panel_scroll_dir: 0.0,
+            panel_preload_at: 0.0,
+            thumb_wants: Vec::new(),
             startup_done: false,
             settings_ui: SettingsUi::default(),
             confirm_delete: None,
@@ -350,6 +374,18 @@ impl App {
         self.pan = Vec2::ZERO;
         self.fit_mode = FitMode::Window;
         self.wall_scroll_pending = false;
+        self.reset_thumb_scroll();
+    }
+
+    /// 切换目录后重置缩略图滚动/预加载状态，并允许重试之前失败的文件
+    fn reset_thumb_scroll(&mut self) {
+        self.wall_scroll_offset = Vec2::ZERO;
+        self.wall_scroll_dir = 0.0;
+        self.wall_preload_at = 0.0;
+        self.panel_scroll_offset = Vec2::ZERO;
+        self.panel_scroll_dir = 0.0;
+        self.panel_preload_at = 0.0;
+        self.thumbs.clear_failed();
     }
 
     /// 切换到同级的另一个目录（保持当前视图和幻灯片状态）
@@ -370,6 +406,7 @@ impl App {
         self.pan = Vec2::ZERO;
         self.fit_mode = FitMode::Window;
         self.wall_scroll_pending = true;
+        self.reset_thumb_scroll();
         if was_gallery {
             self.load_current(cc);
         }
@@ -462,6 +499,7 @@ impl App {
                 let quality = self.config.jpeg_quality;
                 match rotate_image_file(&path, deg, quality) {
                     Ok(()) => {
+                        self.thumbs.invalidate(&path);
                         let deg_text = deg.to_string();
                         self.set_status_args(K::StatusRotated, &[("deg", &deg_text)]);
                         self.load_current(cc);
@@ -513,6 +551,7 @@ impl App {
                     let quality = self.config.jpeg_quality;
                     match resize_image_file(&path, w, h, filter, quality) {
                         Ok(()) => {
+                            self.thumbs.invalidate(&path);
                             let ws = w.to_string();
                             let hs = h.to_string();
                             self.set_status_args(K::StatusResized, &[("w", &ws), ("h", &hs)]);
@@ -529,6 +568,7 @@ impl App {
                     let quality = self.config.jpeg_quality;
                     match crop_image_file(&path, rect, quality) {
                         Ok(()) => {
+                            self.thumbs.invalidate(&path);
                             self.set_status(K::StatusCropped);
                             self.load_current(cc);
                         }
@@ -594,6 +634,7 @@ impl App {
                 } else {
                     self.set_status(K::StatusTrashed);
                 }
+                self.thumbs.invalidate(&path);
                 if let Some(real) = self.gallery.files.iter().position(|p| p == &path) {
                     self.gallery.remove_file(real);
                 }
@@ -625,6 +666,7 @@ impl App {
             let quality = self.config.jpeg_quality;
             match save_image_file(&path, &path, quality) {
                 Ok(()) => {
+                    self.thumbs.invalidate(&path);
                     self.set_status(K::StatusSaved);
                     self.load_current(cc);
                 }
@@ -699,6 +741,7 @@ impl App {
                     match std::fs::rename(&path, &dest_path) {
                         Ok(()) => {
                             let dest = dest_path.display().to_string();
+                            self.thumbs.invalidate(&path);
                             self.set_status_args(K::StatusMoved, &[("path", &dest)]);
                             self.gallery.rescan();
                             if self.view == View::Gallery {
@@ -744,6 +787,7 @@ impl App {
                 self.view = View::Gallery;
                 self.slideshow = false;
                 self.slideshow_timer = 0.0;
+                self.reset_thumb_scroll();
                 self.load_current(cc);
             }
         }
@@ -1357,34 +1401,39 @@ impl App {
     /// 渲染缩略图面板（`vertical` 为左右两侧时纵向排列）
     fn render_panel(&mut self, ui: &mut Ui, cc: &Context, vertical: bool) {
         let thumb_size = (self.config.panel_height - 8.0).clamp(40.0, 312.0);
+        let px_size = thumb_pixel_size(thumb_size, cc.pixels_per_point());
         let len = self.gallery.len();
         let current_index = self.gallery.index;
         let loading = self.view == View::Gallery && self.loading;
         let crop = self.config.crop_thumbnails;
         let pal = self.pal;
         let mut goto_index: Option<usize> = None;
+        let mut visible_idx: Vec<usize> = Vec::new();
+        let mut preload_idx: Vec<usize> = Vec::new();
+        let now = cc.input(|i| i.time);
 
         {
             let gallery = &self.gallery;
             let thumbs = &mut self.thumbs;
-            let mut draw = |ui: &mut Ui| {
+            let mut draw = |ui: &mut Ui, visible_idx: &mut Vec<usize>, preload_idx: &mut Vec<usize>| {
+                let clip = ui.clip_rect();
+                let preload_rect = clip.expand(PRELOAD_MARGIN_PX);
                 for i in 0..len {
                     let Some(file) = gallery.at(i) else {
                         continue;
                     };
                     let thumb_rect =
                         Rect::from_min_size(ui.next_widget_position(), Vec2::splat(thumb_size));
-                    let clip = ui.clip_rect();
                     if i == current_index && loading {
                         ui.scroll_to_rect(thumb_rect, Some(Align::Center));
                     }
                     if clip.intersects(thumb_rect) {
-                        thumbs.request(file);
+                        visible_idx.push(i);
                         let bg =
                             Rect::from_min_size(thumb_rect.min, Vec2::splat(thumb_size));
                         let painter = ui.painter();
                         painter.rect_filled(bg, 3.0, pal.card);
-                        if let Some(tex) = thumbs.get_mut(file) {
+                        if let Some(tex) = thumbs.get_mut(file, px_size) {
                             let ts = tex.size_vec2();
                             if ts.x > 0.0 && ts.y > 0.0 {
                                 let uv =
@@ -1436,28 +1485,60 @@ impl App {
                         if response.clicked() {
                             goto_index = Some(i);
                         }
+                    } else if preload_rect.intersects(thumb_rect) {
+                        preload_idx.push(i);
                     }
                     ui.allocate_space(vec2(thumb_size + 4.0, thumb_size + 4.0));
                 }
             };
+            let scroll_off;
             if vertical {
-                ScrollArea::vertical()
+                let out = ScrollArea::vertical()
                     .id_salt("thumb_panel_scroll_v")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        draw(ui);
+                        draw(ui, &mut visible_idx, &mut preload_idx);
                     });
+                scroll_off = out.state.offset.y;
             } else {
-                ScrollArea::horizontal()
+                let out = ScrollArea::horizontal()
                     .id_salt("thumb_panel_scroll_h")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            draw(ui);
+                            draw(ui, &mut visible_idx, &mut preload_idx);
                         });
                     });
+                scroll_off = out.state.offset.x;
             }
+            self.track_panel_scroll(scroll_off, now);
         }
+
+        // 按滚动方向排序：继续滚动时优先加载即将进入视口的项（qimgv 的 lastScrollDirection）
+        order_thumb_indices(&mut visible_idx, &mut preload_idx, self.panel_scroll_dir);
+        let preload_enabled = now >= self.panel_preload_at;
+        let visible: Vec<PathBuf> = visible_idx
+            .iter()
+            .filter_map(|&i| self.gallery.at(i).cloned())
+            .collect();
+        let preload: Vec<PathBuf> = if preload_enabled {
+            preload_idx
+                .iter()
+                .filter_map(|&i| self.gallery.at(i).cloned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.thumb_wants.push(ThumbWant {
+            size: px_size,
+            visible,
+            preload,
+        });
+        if !preload_enabled && !preload_idx.is_empty() {
+            let wait = (self.panel_preload_at - now).max(0.0);
+            cc.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        }
+
         let opts = self.thumb_texture_options();
         self.thumbs.poll(cc.clone(), opts);
         if let Some(i) = goto_index {
@@ -1468,6 +1549,26 @@ impl App {
                 self.wall_scroll_pending = true;
             }
         }
+    }
+
+    /// 跟踪缩略图面板滚动：记录方向，并在滚动停止后延迟启动预加载
+    fn track_panel_scroll(&mut self, offset: f32, now: f64) {
+        let delta = offset - self.panel_scroll_offset.x;
+        if delta.abs() > 0.5 {
+            self.panel_scroll_dir = if delta > 0.0 { 1.0 } else { -1.0 };
+            self.panel_preload_at = now + PRELOAD_DELAY_SECS;
+        }
+        self.panel_scroll_offset.x = offset;
+    }
+
+    /// 跟踪图片墙滚动：记录方向，并在滚动停止后延迟启动预加载
+    fn track_wall_scroll(&mut self, offset: Vec2, now: f64) {
+        let delta = offset.y - self.wall_scroll_offset.y;
+        if delta.abs() > 0.5 {
+            self.wall_scroll_dir = if delta > 0.0 { 1.0 } else { -1.0 };
+            self.wall_preload_at = now + PRELOAD_DELAY_SECS;
+        }
+        self.wall_scroll_offset = offset;
     }
 
     /// 渲染图片墙（默认视图）：响应式缩略图网格，滚动浏览，点击进入单图视图
@@ -1519,6 +1620,7 @@ impl App {
         let label_h = 20.0;
         let gap = 12.0;
         let crop = self.config.crop_thumbnails;
+        let px_size = thumb_pixel_size(cell, cc.pixels_per_point());
         let avail_w = ui.available_width().max(cell + gap);
         let cols = (((avail_w + gap) / (cell + gap)).floor() as usize).max(1);
         let rows = (n + cols - 1) / cols;
@@ -1527,8 +1629,11 @@ impl App {
         let scroll_pending = self.wall_scroll_pending;
         let mut clicked: Option<usize> = None;
         let mut double_clicked = false;
+        let mut visible_idx: Vec<usize> = Vec::new();
+        let mut preload_idx: Vec<usize> = Vec::new();
+        let now = cc.input(|i| i.time);
 
-        ScrollArea::vertical()
+        let scroll_out = ScrollArea::vertical()
             .id_salt(("wall", self.gallery.dir.clone()))
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1538,6 +1643,7 @@ impl App {
                 let x0 = content_rect.min.x + ((content_rect.width() - grid_w) / 2.0).max(0.0);
                 let y0 = content_rect.min.y + gap;
                 let clip = ui.clip_rect();
+                let preload_rect = clip.expand(PRELOAD_MARGIN_PX);
 
                 // 不克隆文件列表：直接借用 self.gallery.files，仅延迟处理点击
                 for i in 0..self.gallery.len() {
@@ -1556,17 +1662,20 @@ impl App {
                         ui.scroll_to_rect(card_rect, Some(Align::Center));
                     }
                     if !clip.intersects(card_rect) {
+                        if preload_rect.intersects(card_rect) {
+                            preload_idx.push(i);
+                        }
                         continue;
                     }
+                    visible_idx.push(i);
 
-                    self.thumbs.request(file);
                     let resp = ui.interact(card_rect, Id::new(("wall_item", i)), Sense::click());
 
                     let painter = ui.painter();
                     let img_box = Rect::from_min_size(card_min, Vec2::splat(cell));
                     painter.rect_filled(img_box, 6.0, pal.card);
 
-                    if let Some(tex) = self.thumbs.get_mut(file) {
+                    if let Some(tex) = self.thumbs.get_mut(file, px_size) {
                         let ts = tex.size_vec2();
                         if ts.x > 0.0 && ts.y > 0.0 {
                             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
@@ -1637,6 +1746,35 @@ impl App {
             });
         if scroll_pending {
             self.wall_scroll_pending = false;
+        }
+        let scroll_off = scroll_out.state.offset;
+        self.track_wall_scroll(scroll_off, now);
+
+        // 按滚动方向排序：向下滚动时优先加载下方即将进入视口的项，
+        // 向上滚动时优先加载上方/靠前的项
+        order_thumb_indices(&mut visible_idx, &mut preload_idx, self.wall_scroll_dir);
+        // 滚动刚停止后先只加载可见项；延迟结束后再加入视口外预加载项
+        let preload_enabled = now >= self.wall_preload_at;
+        let visible: Vec<PathBuf> = visible_idx
+            .iter()
+            .filter_map(|&i| self.gallery.at(i).cloned())
+            .collect();
+        let preload: Vec<PathBuf> = if preload_enabled {
+            preload_idx
+                .iter()
+                .filter_map(|&i| self.gallery.at(i).cloned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.thumb_wants.push(ThumbWant {
+            size: px_size,
+            visible,
+            preload,
+        });
+        if !preload_enabled && !preload_idx.is_empty() {
+            let wait = (self.wall_preload_at - now).max(0.0);
+            cc.request_repaint_after(std::time::Duration::from_secs_f64(wait));
         }
 
         if let Some(i) = clicked {
@@ -1856,6 +1994,7 @@ impl App {
         let old_params = self.load_params();
         let old_sort = self.gallery.sort_mode;
         let old_texture_options = self.thumb_texture_options();
+        let old_thumb_threads = self.config.thumb_threads;
 
         let mut new_config = self.settings_ui.draft.clone();
         new_config.sanitize();
@@ -1874,6 +2013,10 @@ impl App {
 
         self.show_panel = self.config.show_panel;
         self.thumbs.set_capacity(self.config.thumb_cache_size);
+        if self.config.thumb_threads != old_thumb_threads {
+            self.thumbs.set_thread_count(self.config.thumb_threads);
+        }
+        self.thumbs.set_disk_cache(self.config.thumb_disk_cache);
         if self.thumb_texture_options() != old_texture_options {
             // 采样选项属于纹理创建参数，清掉旧缩略图让它们按新选项重建
             self.thumbs.clear();
@@ -1924,6 +2067,7 @@ impl eframe::App for App {
         }
 
         // 每帧轮询缩略图生成结果（图片墙/面板共用）
+        self.thumb_wants.clear();
         let opts = self.thumb_texture_options();
         self.thumbs.poll(ctx.clone(), opts);
 
@@ -2063,6 +2207,14 @@ impl eframe::App for App {
                     }
                 }
             });
+
+        // 把本帧各视图的缩略图请求提交给后台线程池：可见项优先，其次是延迟后的预加载项；
+        // 没有视图在请求缩略图时取消尚未开始的任务
+        if self.thumb_wants.is_empty() {
+            self.thumbs.cancel_pending();
+        } else {
+            self.thumbs.set_wanted(&self.thumb_wants);
+        }
 
         // 渲染面板窗口
         self.render_panels(ctx);
@@ -2225,6 +2377,43 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
     }
+}
+
+/// 按滚动方向排列缩略图索引（索引升序对应画布中从上到下 / 从左到右，
+/// 滚动偏移增大即向索引增大的方向移动）：
+/// - 可见项：向滚动方向排序（向下滚动按索引升序，向上滚动按索引降序）；
+/// - 预加载项：沿滚动方向从当前视口向外排列，先加载即将进入视口的项，再加载更远的项。
+fn order_thumb_indices(visible: &mut Vec<usize>, preload: &mut Vec<usize>, dir: f32) {
+    if dir < 0.0 {
+        visible.reverse();
+    }
+    let (Some(&first), Some(&last)) = (
+        visible.iter().min(),
+        visible.iter().max(),
+    ) else {
+        if dir < 0.0 {
+            preload.reverse();
+        }
+        return;
+    };
+    // preload 按索引升序收集：i > last 的升序即向下滚动时由近到远，
+    // i < first 的降序即向上滚动时由近到远
+    let below: Vec<usize> = preload.iter().copied().filter(|&i| i > last).collect();
+    let above: Vec<usize> = preload
+        .iter()
+        .copied()
+        .filter(|&i| i < first)
+        .rev()
+        .collect();
+    let mut ordered = Vec::with_capacity(preload.len());
+    if dir < 0.0 {
+        ordered.extend(above);
+        ordered.extend(below);
+    } else {
+        ordered.extend(below);
+        ordered.extend(above);
+    }
+    *preload = ordered;
 }
 
 /// 在图片区域下方绘制棋盘格（仅绘制可见部分）
