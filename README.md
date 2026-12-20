@@ -8,15 +8,24 @@ Current version: **0.4.0**.
 
 ## Features
 
+- **qimgv-style Preferences** (`P`) — six tabs (General, Appearance, Scaling & zoom, Controls, Advanced, About) with a draft-based **OK / Apply / Cancel** footer. Every option is persisted; old `config.json` files keep working and missing fields fall back to defaults.
+- **Multi-language UI** — 简体中文, English, Deutsch, Русский. Follow the system language or pin one in Preferences; the whole interface (panels, help, sidebar, preferences, status messages) updates immediately on Apply, with English as fallback.
 - **Two views** — a responsive thumbnail wall (default) and a single-image view. `Enter` toggles between them, `Esc` returns to the wall.
 - **Windows Explorer-style directory tree** in the left sidebar (`[`): fixed drive roots, expand/collapse arrows, hierarchy guide lines, current folder highlighted and auto-revealed, plus Quick Access shortcuts. Subfolders are loaded lazily.
+- **Folder navigation & sorting** — choose what happens at the first/last image (stop, loop in the current folder, or jump to the next/previous folder that contains images) and sort by name, modification time, or file size.
 - **Fast decoding** — JPEGs are decoded at reduced resolution with zune-jpeg's scaled IDCT, so a 6000×4000 photo is only decoded at the size you actually see. Thumbnails are LRU-cached.
+- **Scaling & zoom quality** — nearest-neighbor / bilinear / bicubic / Lanczos3 resampling, smooth upscaling, mipmaps for smooth downscaling, and relative or absolute zoom steps.
+- **Thumbnail panel & wall** — panel can sit at the bottom, top, left, or right; crop thumbnails to fill; adjustable wall thumbnail size; configurable thumbnail texture cache (32–1024 entries).
+- **Appearance** — dark or light theme, custom accent color, 80–150% interface scale, and a checkerboard background behind transparent images.
 - **EXIF panel** (`I`) and original resolution in the status bar.
-- **Quick copy / move** (`C` / `M`) into any of nine configurable destination folders, selected with `1`–`9`.
-- **Editing** — rotate, crop, resize, save and save as.
-- **Slideshow** (`0`) and shuffle (`Ctrl+0`).
-- **File actions** — delete to the Recycle Bin or permanently, open file / containing folder, go to parent directory.
-- **Dark UI** with a statically embedded GB2312 Chinese font subset; no system font dependency at runtime.
+- **Quick copy / move** (`C` / `M`) into any of nine configurable destination folders (with a folder picker in Preferences), selected with `1`–`9`.
+- **Editing** — rotate, crop, resize, save and save as; JPEG save quality is configurable (1–100).
+- **Slideshow** (`0`, optional looping, configurable interval) and shuffle (`Ctrl+0`).
+- **File actions** — delete to the Recycle Bin or permanently (each can require confirmation), open file / containing folder, go to parent directory.
+- **Rebindable shortcuts** — 15 navigation, view, playback, panel, sidebar, and quick copy/move actions can be remapped under Controls with live key capture and conflict / reserved-key checks.
+- **Window & overlay tweaks** — image info in the native window title, semi-transparent fullscreen info bar, and a toggleable status bar.
+- **Self-contained UI** — dark/light custom-drawn chrome with a statically embedded GB2312 Chinese font subset that also covers the Cyrillic and Latin-Extended glyphs used by the bundled translations; no system font dependency at runtime.
+- **Iris Frame app icon** — the selected ink-and-amber eye badge (`01 瞳框`) is embedded in `seepic.exe` as a multi-size Windows icon (16–256 px) and set as the runtime window / taskbar icon.
 
 ## Supported formats
 
@@ -25,6 +34,8 @@ Current version: **0.4.0**.
 ## Build and run
 
 Requires a Rust toolchain with Cargo (edition 2021).
+
+On Windows the executable icon is embedded during the build by `build.rs`: `windres` (MSYS2/MinGW, for `windows-gnu`) or `rc.exe` (Windows SDK, for `windows-msvc`) must be available on `PATH`, or pointed to by `WINDRES` / `RC`. Other platforms skip the resource step; the window icon is still set at runtime.
 
 ```bash
 cargo build --release
@@ -45,13 +56,15 @@ The first non-option argument is the path to open:
 
 ## Keyboard shortcuts
 
-Press `H` inside the app to open the built-in help panel.
+Press `P` to open **Preferences**; `H` opens the built-in help panel, which always shows the currently active bindings.
+
+The defaults below can be remapped in **Preferences → Controls** (next/previous/first/last image, toggle wall/single view, toggle fullscreen, cycle fit modes, slideshow, shuffle, EXIF, help, preferences, sidebar, quick copy/move). Fixed keys cannot be assigned to those actions: `Esc`, `Tab`, `Backspace`, `Delete`, `F11`, plain `X` / `R`, plain `1`–`9`, `Ctrl+O` / `D` / `L` / `R` / `S`, and `Ctrl+Shift+S`.
 
 ### Navigation and views
 
-| Key | Action |
+| Default key | Action |
 | --- | --- |
-| `←` / `→` | Previous / next image (mouse wheel works too) |
+| `←` / `→` | Previous / next image (mouse wheel works too by default) |
 | `Home` / `End` | First / last image |
 | `Enter` | Toggle thumbnail wall ↔ single image |
 | `Esc` | Return to wall / close panel / exit crop or fullscreen |
@@ -61,20 +74,20 @@ Press `H` inside the app to open the built-in help panel.
 
 ### Display
 
-| Key | Action |
+| Default key | Action |
 | --- | --- |
 | `Space` | Cycle through fit modes |
 | `1` / `2` / `3` | Fit to window / fit to width / actual size |
-| `Ctrl` + wheel | Zoom in / out |
+| `Ctrl` + wheel | Zoom in / out (swap with plain wheel in Preferences → Controls) |
 | Right-drag | Pan the image |
 | `F` / `F11` / double-click | Toggle fullscreen |
 | `Ctrl` + wheel (wall) | Resize wall thumbnails (90–320 px) |
 
 ### Playback
 
-| Key | Action |
+| Default key | Action |
 | --- | --- |
-| `0` | Toggle slideshow (interval configurable) |
+| `0` | Toggle slideshow (interval and looping are configurable) |
 | `Ctrl` + `0` | Toggle shuffle order |
 
 ### Editing (single-image view only)
@@ -90,48 +103,103 @@ Editing keys are ignored on the thumbnail wall.
 
 ### Files and panels
 
-| Key | Action |
+| Default key | Action |
 | --- | --- |
 | `C` / `M` | Quick copy / quick move panel; then press `1`–`9` |
-| `Delete` | Move to Recycle Bin |
-| `Shift` + `Delete` | Delete permanently |
+| `Delete` | Move to Recycle Bin (optional confirmation) |
+| `Shift` + `Delete` | Delete permanently (optional confirmation) |
 | `Ctrl` + `O` | Open a file |
 | `Ctrl` + `D` | Open the containing folder |
-| `I` / `H` / `P` | EXIF / help / settings panel |
+| `I` / `H` / `P` | EXIF / help / Preferences window |
+
+## Preferences
+
+`P` opens a qimgv-style Preferences window. Changes edit a draft copy of the configuration: **OK** applies and closes, **Apply** applies immediately and keeps the window open (so you can preview a language, theme, or scale change), and **Cancel** / `Esc` / the title-bar close button discards the draft.
+
+| Tab | Settings |
+| --- | --- |
+| **General** | Interface language, behavior at folder ends, sorting mode, slideshow loop/interval, thumbnail panel visibility/position/height, crop thumbnails, wall cell size, window title info, fullscreen info bar, status bar, nine quick copy/move folders |
+| **Appearance** | Dark/light theme, accent color, checkerboard for transparent images, interface scale (80–150%) |
+| **Scaling & zoom** | Scaling filter, smooth upscaling, mipmaps, zoom step, relative vs. absolute zoom |
+| **Controls** | Mouse wheel behavior, rebindable shortcut table with key capture, conflict messages, reset shortcuts |
+| **Advanced** | JPEG save quality (1–100), confirmation before moving to Recycle Bin / permanent delete, thumbnail cache capacity, reset all settings |
+| **About** | Version, license, project link |
 
 ## Configuration
 
-Settings are stored as JSON in the platform config directory — for example `%APPDATA%\SeePic\config.json` on Windows or `~/.config/SeePic/config.json` on Linux. Press `P` to edit them in the app.
+Settings are stored as JSON in the platform config directory — for example `%APPDATA%\SeePic\config\config.json` on Windows or `~/.config/SeePic/config.json` on Linux. Press `P` to edit them in the app.
 
 ```json
 {
-  "destinations": ["C:\\WorkBuddy工作目录", "~", "~/Desktop", "~/Downloads", "", "", "", "", ""],
+  "destinations": [
+    "C:\\WorkBuddy工作目录", "~", "~\\Desktop", "~\\Downloads",
+    "~\\Pictures", "~\\Documents", "", "", ""
+  ],
   "slideshow_secs": 3.0,
   "panel_height": 120.0,
-  "show_panel": false
+  "show_panel": false,
+  "language": "",
+  "nav_mode": "loop",
+  "sort_mode": "name_asc",
+  "slideshow_loop": true,
+  "panel_position": "bottom",
+  "crop_thumbnails": false,
+  "wall_cell": 180.0,
+  "window_title_info": true,
+  "fullscreen_info_bar": true,
+  "show_status_bar": true,
+  "theme": "dark",
+  "accent_color": [48, 140, 198],
+  "checkerboard": true,
+  "ui_scale": 1.0,
+  "scale_filter": "bicubic",
+  "smooth_upscaling": true,
+  "mipmaps": true,
+  "zoom_step": 0.1,
+  "zoom_absolute": false,
+  "wheel_zooms": false,
+  "shortcuts": {},
+  "jpeg_quality": 95,
+  "confirm_trash": true,
+  "confirm_delete": true,
+  "thumb_cache_size": 240
 }
 ```
 
-- `destinations` — nine folders for quick copy/move. `~` and `~/...` expand to the home directory.
-- `slideshow_secs` — slide interval in seconds (0.5–60).
-- `panel_height` — thumbnail strip height in pixels (60–300).
-- `show_panel` — show the thumbnail strip at startup.
+- `destinations` — nine folders for quick copy/move. `~` and `~/...` (or `~\...`) expand to the home directory.
+- `slideshow_secs` — slide interval in seconds (0.5–3600).
+- `panel_height` — thumbnail strip height in pixels (60–320); also the vertical strip width when the panel is on the left/right.
+- `show_panel` — show the thumbnail strip.
+- `language` — `""` follows the system language, or `zh-CN`, `en-US`, `de-DE`, `ru-RU`; unknown codes fall back to the system language.
+- `nav_mode` — `stop`, `loop`, or `next_folder` at the first/last image.
+- `sort_mode` — `name_asc`, `name_desc`, `newest`, `oldest`, `largest`, `smallest`.
+- `slideshow_loop`, `panel_position` (`bottom` / `top` / `left` / `right`), `crop_thumbnails`, `wall_cell` (90–320), `window_title_info`, `fullscreen_info_bar`, `show_status_bar` — general UI behavior.
+- `theme` (`dark` / `light`), `accent_color` (RGB), `checkerboard`, `ui_scale` (0.8–1.5).
+- `scale_filter` (`nearest` / `bilinear` / `bicubic` / `lanczos3`), `smooth_upscaling`, `mipmaps`, `zoom_step` (0.05–1.0), `zoom_absolute`.
+- `wheel_zooms` — `false`: wheel navigates, `Ctrl`+wheel zooms; `true`: wheel zooms, `Ctrl`+wheel navigates.
+- `shortcuts` — optional overrides keyed by stable action id, e.g. `{"next_image": "N", "toggle_sidebar": "Ctrl+B"}`. Unlisted actions use their defaults; invalid, reserved, or conflicting overrides are discarded on load.
+- `jpeg_quality` (1–100), `confirm_trash`, `confirm_delete`, `thumb_cache_size` (32–1024).
 
-The thumbnail strip can also be toggled from the settings window.
+Older config files written by previous versions are read as-is: missing fields get their defaults, and out-of-range values are clamped.
 
 ## Project layout
 
 ```text
-src/main.rs      Entry point, CLI argument, dark theme, embedded font
-src/app.rs       Main UI, input handling, editing, panels
-src/gallery.rs   Directory scan, natural sort, shuffle order
-src/loader.rs    Background decoding thread
-src/decode.rs    Scaled JPEG decode and EXIF orientation
-src/thumbs.rs    Thumbnail generation and LRU cache
-src/sidebar.rs   Directory tree
-src/config.rs    JSON config persistence
-assets/          Embedded Chinese font subset
-test_images/     Six sample PNG images
+src/main.rs       Entry point, CLI argument, embedded font, runtime window icon
+build.rs          Windows .ico resource embedding (windres / rc.exe)
+src/app.rs        Main UI, input handling, editing, panels, Preferences integration
+src/settings.rs   qimgv-style Preferences window (tabs, draft editing, shortcut capture)
+src/i18n.rs       Interface translations (zh-CN / en-US / de-DE / ru-RU) and system language detection
+src/shortcuts.rs  Rebindable shortcuts: parsing, display, matching, conflict checks
+src/theme.rs      Dark/light palettes, accent color and interface scale
+src/gallery.rs    Directory scan, sorting, sibling-folder navigation, shuffle order
+src/loader.rs     Background decoding thread and texture sampling options
+src/decode.rs     Scaled JPEG decode, EXIF orientation, scaling filters
+src/thumbs.rs     Thumbnail generation and LRU cache
+src/sidebar.rs    Localized directory tree
+src/config.rs     JSON config persistence, defaults, clamping and migration
+assets/           Embedded font subset and Iris Frame icon (seepic.ico / .png / .svg / .rc)
+test_images/      Six sample PNG images
 ```
 
 ## Performance
@@ -152,7 +220,7 @@ The gains come from scaled JPEG decoding, EXIF orientation applied directly to R
 cargo test
 ```
 
-Seven unit tests cover extension scanning, natural sorting, decode scale selection, scaled dimensions, alpha handling, thumbnail sizing and EXIF orientation.
+Thirty-one unit tests cover extension scanning, natural sorting by name/time/size, sibling-folder lookup, decode scale selection and dimensions, alpha handling, EXIF orientation, sidebar roots, config defaults/migration/clamping, language detection/placeholders, and shortcut parsing/validation/conflict cleanup.
 
 ## License
 

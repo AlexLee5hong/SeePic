@@ -1,5 +1,7 @@
+use crate::config::SortMode;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 /// 支持的图片扩展名（小写，不含点；与 Path::extension() 返回值一致）
 pub const IMAGE_EXTS: &[&str] = &[
@@ -19,7 +21,13 @@ pub fn is_image_file(path: &Path) -> bool {
 }
 
 /// 扫描目录中的图片文件，按文件名自然排序
+#[cfg(test)]
 pub fn scan_dir(dir: &Path) -> Vec<PathBuf> {
+    scan_dir_sorted(dir, SortMode::NameAsc)
+}
+
+/// 按指定排序模式扫描目录中的图片文件
+pub fn scan_dir_sorted(dir: &Path, mode: SortMode) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(entries) = fs::read_dir(dir) {
         let mut items: Vec<PathBuf> = entries
@@ -27,10 +35,88 @@ pub fn scan_dir(dir: &Path) -> Vec<PathBuf> {
             .map(|e| e.path())
             .filter(|p| p.is_file() && is_image_file(p))
             .collect();
-        items.sort_by(|a, b| natural_cmp(a, b));
+        items.sort_by(|a, b| match mode {
+            SortMode::NameAsc => natural_cmp(a, b),
+            SortMode::NameDesc => natural_cmp(b, a),
+            SortMode::Newest => modified_nanos(b)
+                .cmp(&modified_nanos(a))
+                .then_with(|| natural_cmp(a, b)),
+            SortMode::Oldest => modified_nanos(a)
+                .cmp(&modified_nanos(b))
+                .then_with(|| natural_cmp(a, b)),
+            SortMode::Largest => file_size(b).cmp(&file_size(a)).then_with(|| natural_cmp(a, b)),
+            SortMode::Smallest => file_size(a).cmp(&file_size(b)).then_with(|| natural_cmp(a, b)),
+        });
         out = items;
     }
     out
+}
+
+fn modified_nanos(path: &Path) -> u128 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn file_size(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// 目录是否包含至少一张支持的图片
+pub fn dir_has_images(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .any(|p| p.is_file() && is_image_file(&p))
+        })
+        .unwrap_or(false)
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// 在同级目录中向前/向后查找下一个包含图片的文件夹（不循环）。
+/// `delta` 为 +1（下一个）或 -1（上一个）。
+pub fn sibling_dir_with_images(current: &Path, delta: i32) -> Option<PathBuf> {
+    if delta == 0 {
+        return None;
+    }
+    let parent = current.parent()?;
+    let mut dirs: Vec<PathBuf> = fs::read_dir(parent)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .filter(|p| {
+            !p.file_name()
+                .map(|n| n.to_string_lossy().starts_with('.'))
+                .unwrap_or(false)
+        })
+        .collect();
+    dirs.sort_by(|a, b| natural_cmp(a, b));
+    let pos = dirs.iter().position(|d| same_dir(d, current))?;
+    let step = if delta > 0 { 1 } else { -1 };
+    let mut i = pos as isize + step;
+    while i >= 0 && (i as usize) < dirs.len() {
+        let candidate = &dirs[i as usize];
+        if dir_has_images(candidate) {
+            return Some(candidate.clone());
+        }
+        i += step;
+    }
+    None
 }
 
 /// 自然排序：file2.png < file10.png
@@ -82,21 +168,33 @@ pub struct Gallery {
     pub index: usize,
     /// 随机播放顺序（打乱的索引序列），None 表示顺序播放
     pub shuffle_order: Option<Vec<usize>>,
+    /// 当前排序模式
+    pub sort_mode: SortMode,
 }
 
 impl Gallery {
+    #[cfg(test)]
     pub fn new(dir: PathBuf) -> Self {
-        let files = scan_dir(&dir);
+        Self::with_sort(dir, SortMode::NameAsc)
+    }
+
+    pub fn with_sort(dir: PathBuf, sort_mode: SortMode) -> Self {
+        let files = scan_dir_sorted(&dir, sort_mode);
         Self {
             dir,
             files,
             index: 0,
             shuffle_order: None,
+            sort_mode,
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.files.is_empty()
+    /// 更改排序模式并保持当前图片（若仍存在）
+    pub fn set_sort_mode(&mut self, mode: SortMode) {
+        if self.sort_mode != mode {
+            self.sort_mode = mode;
+            self.rescan();
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -204,7 +302,7 @@ impl Gallery {
     pub fn rescan(&mut self) {
         let cur = self.current().cloned();
         let shuffled = self.shuffle_order.take().is_some();
-        self.files = scan_dir(&self.dir);
+        self.files = scan_dir_sorted(&self.dir, self.sort_mode);
         if let Some(c) = cur {
             if let Some(pos) = self.files.iter().position(|f| f == &c) {
                 self.index = pos;
@@ -253,7 +351,15 @@ mod tests {
                 .collect(),
             index: 1,
             shuffle_order: Some(vec![2, 0, 1]),
+            sort_mode: SortMode::NameAsc,
         }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("seepic_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]
@@ -278,8 +384,7 @@ mod tests {
 
     #[test]
     fn rescan_rebuilds_shuffle_after_directory_changes() {
-        let dir = std::env::temp_dir().join(format!("seepic_rescan_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("rescan");
         for name in ["a.png", "b.png", "c.png"] {
             std::fs::write(dir.join(name), b"x").unwrap();
         }
@@ -295,17 +400,12 @@ mod tests {
         assert_eq!(order, vec![0, 1, 2, 3]);
         gallery.toggle_shuffle();
         assert_eq!(gallery.current().cloned(), current);
-        for name in ["a.png", "b.png", "c.png", "d.png"] {
-            std::fs::remove_file(dir.join(name)).unwrap();
-        }
-        std::fs::remove_dir(dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn scan_finds_common_image_extensions_case_insensitive() {
-        let dir = std::env::temp_dir().join("seepic_test_scan_1234");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("scan");
         for name in ["a.PNG", "b.jpg", "c.jpeg", "d.webp", "e.gif"] {
             std::fs::write(dir.join(name), b"x").unwrap();
         }
@@ -325,9 +425,7 @@ mod tests {
 
     #[test]
     fn natural_sort_orders_numbers() {
-        let dir = std::env::temp_dir().join("seepic_test_sort_1234");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("sort");
         for name in ["img10.png", "img2.png", "img1.png"] {
             std::fs::write(dir.join(name), b"x").unwrap();
         }
@@ -338,5 +436,74 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["img1.png", "img2.png", "img10.png"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn names(files: &[PathBuf]) -> Vec<String> {
+        files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn sort_modes_order_by_name_reverse_and_size() {
+        let dir = temp_dir("sort_modes");
+        std::fs::write(dir.join("img2.png"), b"xx").unwrap();
+        std::fs::write(dir.join("img10.png"), b"xxxxxx").unwrap();
+        std::fs::write(dir.join("img1.png"), b"x").unwrap();
+
+        assert_eq!(
+            names(&scan_dir_sorted(&dir, SortMode::NameDesc)),
+            vec!["img10.png", "img2.png", "img1.png"]
+        );
+        assert_eq!(
+            names(&scan_dir_sorted(&dir, SortMode::Largest)),
+            vec!["img10.png", "img2.png", "img1.png"]
+        );
+        assert_eq!(
+            names(&scan_dir_sorted(&dir, SortMode::Smallest)),
+            vec!["img1.png", "img2.png", "img10.png"]
+        );
+        let largest_first = scan_dir_sorted(&dir, SortMode::Largest);
+        assert_eq!(
+            names(&scan_dir_sorted(&dir, SortMode::Newest)).len(),
+            largest_first.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_sort_mode_rescans_and_keeps_current_file() {
+        let dir = temp_dir("sort_keep");
+        std::fs::write(dir.join("a.png"), b"x").unwrap();
+        std::fs::write(dir.join("b.png"), b"xx").unwrap();
+        let mut gallery = Gallery::with_sort(dir.clone(), SortMode::NameAsc);
+        gallery.index = 1; // b.png
+        gallery.set_sort_mode(SortMode::NameDesc);
+        assert_eq!(gallery.current(), Some(&dir.join("b.png")));
+        assert_eq!(gallery.index, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sibling_navigation_skips_empty_folders_and_stops_at_edges() {
+        let root = temp_dir("siblings");
+        let a = root.join("a");
+        let b = root.join("b");
+        let c_empty = root.join("c");
+        let d = root.join("d");
+        for d in [&a, &b, &c_empty, &d] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(a.join("1.png"), b"x").unwrap();
+        std::fs::write(b.join("2.png"), b"x").unwrap();
+        std::fs::write(d.join("3.png"), b"x").unwrap();
+
+        assert_eq!(sibling_dir_with_images(&a, 1), Some(b.clone()));
+        assert_eq!(sibling_dir_with_images(&b, 1), Some(d.clone()));
+        assert_eq!(sibling_dir_with_images(&d, 1), None);
+        assert_eq!(sibling_dir_with_images(&b, -1), Some(a.clone()));
+        assert_eq!(sibling_dir_with_images(&a, -1), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

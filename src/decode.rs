@@ -3,6 +3,7 @@
 //! - 其它格式走 image 通用解码，超大图解码后缩到显示上限
 //! - 统一输出 RGBA8 原始字节，供 egui 纹理零拷贝使用
 
+use crate::config::ScaleFilter;
 use image::imageops::FilterType;
 use image::ImageReader;
 use std::path::Path;
@@ -11,8 +12,14 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::{DecoderOptions, JpegScale};
 use zune_jpeg::JpegDecoder;
 
-/// 主图纹理最长边上限（像素）。超过则缩放解码，避免几千万像素的纹理常驻内存
-pub const MAX_DISPLAY_SIDE: u32 = 2048;
+/// 主图纹理最长边上限（像素）。超过则缩放解码，避免上亿像素的纹理常驻内存。
+///
+/// 之前是 2048：一张 6000×4000 的照片会被缩到 2250×1500（JPEG 1/8 步进里选最小的
+/// ≥2048 档），2.5K/3K 屏全屏 fit 时还要再被双线性放大 1.1~1.5 倍，等于先丢掉一半
+/// 以上真实像素再插值糊回去，清晰度必然不如直接按原图显示的 qimgv。提到 8192 后
+/// 照片/截图基本按原分辨率（或最接近的高档位）进纹理，全屏 1:1 或靠 GPU mipmap
+/// 平滑缩小，和 qimgv 观感一致；8192 也低于所有桌面 GPU 的 MAX_TEXTURE_SIZE（≥16384 或 8192）。
+pub const MAX_DISPLAY_SIDE: u32 = 8192;
 /// 缩略图解码时的目标最长边（2× 缩略图尺寸，保证二次缩放质量）
 const THUMB_DECODE_SIDE: u32 = 512;
 /// 缩略图最终尺寸
@@ -79,10 +86,22 @@ fn decode_jpeg_rgba(bytes: &[u8], cap: u32) -> Result<(u32, u32, u32, u32, Vec<u
     Ok((ow as u32, oh as u32, w as u32, h as u32, pixels))
 }
 
-/// 主图解码：返回 (纹理宽, 纹理高, 原始宽, 原始高, RGBA 字节)。EXIF 方向在此统一应用
+/// 配置里的缩放滤波器 → image crate 的滤波器
+pub fn image_filter(filter: ScaleFilter) -> FilterType {
+    match filter {
+        ScaleFilter::Nearest => FilterType::Nearest,
+        ScaleFilter::Bilinear => FilterType::Triangle,
+        ScaleFilter::Bicubic => FilterType::CatmullRom,
+        ScaleFilter::Lanczos3 => FilterType::Lanczos3,
+    }
+}
+
+/// 主图解码：返回 (纹理宽, 纹理高, 原始宽, 原始高, RGBA 字节)。EXIF 方向在此统一应用。
+/// `filter` 用于超大图按显示上限缩小时的滤波。
 pub fn decode_for_display(
     path: &Path,
     orientation: u32,
+    filter: ScaleFilter,
 ) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
     if is_jpeg_file(path) {
         if let Ok(bytes) = std::fs::read(path) {
@@ -114,7 +133,8 @@ pub fn decode_for_display(
         (ow, oh)
     };
     if img.width().max(img.height()) > MAX_DISPLAY_SIDE {
-        img = img.resize(MAX_DISPLAY_SIDE, MAX_DISPLAY_SIDE, FilterType::Triangle);
+        // 默认 Catmull-Rom（双三次），可在“缩放质量”中改为最近邻/双线性/Lanczos3
+        img = img.resize(MAX_DISPLAY_SIDE, MAX_DISPLAY_SIDE, image_filter(filter));
     }
     let rgba = img.into_rgba8();
     let (w, h) = rgba.dimensions();
@@ -300,15 +320,25 @@ mod tests {
     #[test]
     fn jpeg_reduced_decode_respects_cap_and_is_valid_rgba() {
         let Some(p) = big_jpeg() else { return };
-        let (w, h, ow, oh, px) = decode_for_display(&p, 1).expect("decode big jpeg");
-        assert!(w.max(h) <= MAX_DISPLAY_SIDE * 2, "too large: {w}x{h}");
-        assert!(w.max(h) >= MAX_DISPLAY_SIDE, "too small: {w}x{h}");
+        let (w, h, ow, oh, px) =
+            decode_for_display(&p, 1, ScaleFilter::Bicubic).expect("decode big jpeg");
+        assert!(w.max(h) <= MAX_DISPLAY_SIDE, "too large: {w}x{h}");
         assert_eq!((ow, oh), (6400, 4000), "original dims preserved");
         assert_eq!(px.len(), (w * h * 4) as usize);
         assert!(
             px.chunks_exact(4).all(|c| c[3] == 255),
             "alpha must be opaque"
         );
+    }
+
+    #[test]
+    fn pick_scale_large_cap_keeps_full_quality_for_photos() {
+        // 24MP 照片在 8192 上限下直接全尺寸解码，不再降档
+        assert_eq!(pick_scale(6000, MAX_DISPLAY_SIDE), None);
+        // 上亿像素全景仍会降到不超上限的最高档
+        let s = pick_scale(20000, MAX_DISPLAY_SIDE).unwrap();
+        let out = (20000 * s.numerator() / s.denominator()) as u32;
+        assert!(out >= MAX_DISPLAY_SIDE && out <= MAX_DISPLAY_SIDE * 2);
     }
 
     #[test]

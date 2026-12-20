@@ -1,3 +1,5 @@
+use crate::i18n::{K, Lang};
+use crate::theme::Palette;
 use egui::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -132,7 +134,7 @@ fn list_subdirs(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// 顶部「快速访问」：主目录 / 桌面 / 下载 / 图片。
-fn quick_access() -> Vec<(String, PathBuf)> {
+fn quick_access(lang: Lang) -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = Vec::new();
     if let Some(dirs) = directories::UserDirs::new() {
         let mut add = |label: &str, p: Option<&Path>| {
@@ -142,15 +144,15 @@ fn quick_access() -> Vec<(String, PathBuf)> {
                 }
             }
         };
-        add("主目录", Some(dirs.home_dir()));
-        add("桌面", dirs.desktop_dir());
-        add("下载", dirs.download_dir());
-        add("图片", dirs.picture_dir());
+        add(lang.tr(K::SidebarHome), Some(dirs.home_dir()));
+        add(lang.tr(K::SidebarDesktop), dirs.desktop_dir());
+        add(lang.tr(K::SidebarDownloads), dirs.download_dir());
+        add(lang.tr(K::SidebarPictures), dirs.picture_dir());
     }
     out
 }
 
-fn section_title(ui: &mut Ui, text: &str) {
+fn section_title(ui: &mut Ui, text: &str, pal: &Palette) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.add_space(10.0);
@@ -158,7 +160,7 @@ fn section_title(ui: &mut Ui, text: &str) {
             RichText::new(text)
                 .small()
                 .strong()
-                .color(Color32::from_gray(150)),
+                .color(pal.muted),
         );
     });
     ui.add_space(2.0);
@@ -166,16 +168,22 @@ fn section_title(ui: &mut Ui, text: &str) {
 
 /// 渲染左侧目录树：快速访问 + 此电脑（完整层级树）。
 /// 返回被点击要打开的目录。
-pub fn render(ui: &mut Ui, state: &mut SidebarState, current: &Path) -> Option<PathBuf> {
+pub fn render(
+    ui: &mut Ui,
+    state: &mut SidebarState,
+    current: &Path,
+    lang: Lang,
+    pal: &Palette,
+) -> Option<PathBuf> {
     state.reveal(current);
     let mut opened: Option<PathBuf> = None;
 
-    section_title(ui, "快速访问");
-    for (label, path) in quick_access() {
-        render_quick_row(ui, &label, &path, current, &mut opened);
+    section_title(ui, lang.tr(K::SidebarQuickAccess), pal);
+    for (label, path) in quick_access(lang) {
+        render_quick_row(ui, &label, &path, current, &mut opened, pal);
     }
 
-    section_title(ui, "此电脑");
+    section_title(ui, lang.tr(K::SidebarThisPc), pal);
     ui.separator();
 
     let roots = state.roots();
@@ -195,7 +203,7 @@ pub fn render(ui: &mut Ui, state: &mut SidebarState, current: &Path) -> Option<P
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             for root in &ordered {
-                render_node(ui, state, root, 0, current, &mut opened);
+                render_node(ui, state, root, 0, current, &mut opened, lang, pal);
             }
         });
 
@@ -210,19 +218,20 @@ fn render_quick_row(
     path: &Path,
     current: &Path,
     opened: &mut Option<PathBuf>,
+    pal: &Palette,
 ) {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
     let selected = same_path(path, current);
-    paint_row_bg(ui, rect, response.hovered(), selected);
+    paint_row_bg(ui, rect, response.hovered(), selected, pal);
 
     let x = rect.min.x + 12.0;
-    draw_folder_icon(ui.painter(), pos2(x + 6.0, rect.center().y), false);
+    draw_folder_icon(ui.painter(), pos2(x + 6.0, rect.center().y), false, selected, pal);
     ui.painter().text(
         pos2(x + 22.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(13.0),
-        text_color(selected, response.hovered()),
+        text_color(selected, response.hovered(), pal),
     );
 
     if response.clicked() {
@@ -231,6 +240,7 @@ fn render_quick_row(
 }
 
 /// 渲染一个树节点（本体行 + 递归子树）。
+#[allow(clippy::too_many_arguments)]
 fn render_node(
     ui: &mut Ui,
     state: &mut SidebarState,
@@ -238,16 +248,20 @@ fn render_node(
     depth: u32,
     current: &Path,
     opened: &mut Option<PathBuf>,
+    lang: Lang,
+    pal: &Palette,
 ) {
-    let (children, is_expanded) = render_tree_row(ui, state, dir, depth, current, opened);
+    let (children, is_expanded) =
+        render_tree_row(ui, state, dir, depth, current, opened, lang, pal);
     if is_expanded {
         for child in children {
-            render_node(ui, state, &child, depth + 1, current, opened);
+            render_node(ui, state, &child, depth + 1, current, opened, lang, pal);
         }
     }
 }
 
 /// 只渲染节点本体行（22px，箭头展开/收起，名称进入目录），返回子节点与展开状态。
+#[allow(clippy::too_many_arguments)]
 fn render_tree_row(
     ui: &mut Ui,
     state: &mut SidebarState,
@@ -255,6 +269,8 @@ fn render_tree_row(
     depth: u32,
     current: &Path,
     opened: &mut Option<PathBuf>,
+    lang: Lang,
+    pal: &Palette,
 ) -> (Vec<PathBuf>, bool) {
     state.ensure_loaded(dir);
     let key = path_key(dir);
@@ -264,7 +280,7 @@ fn render_tree_row(
     let selected = same_path(dir, current);
 
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
-    paint_row_bg(ui, rect, response.hovered(), selected);
+    paint_row_bg(ui, rect, response.hovered(), selected, pal);
 
     // 层级引导线（类似 Windows 树的竖向连线）
     let line_x0 = rect.min.x + 4.0;
@@ -272,7 +288,7 @@ fn render_tree_row(
         let lx = line_x0 + level as f32 * INDENT + 7.0;
         ui.painter().line_segment(
             [pos2(lx, rect.min.y), pos2(lx, rect.max.y)],
-            Stroke::new(1.0_f32, Color32::from_gray(70)),
+            Stroke::new(1.0_f32, pal.faint),
         );
     }
 
@@ -285,7 +301,7 @@ fn render_tree_row(
             ui.painter(),
             arrow_rect.center(),
             is_expanded,
-            Color32::from_gray(185),
+            pal.muted,
         );
     }
 
@@ -293,13 +309,15 @@ fn render_tree_row(
         ui.painter(),
         pos2(base_x + 26.0, rect.center().y),
         is_expanded && has_children,
+        selected,
+        pal,
     );
     ui.painter().text(
         pos2(base_x + 40.0, rect.center().y),
         Align2::LEFT_CENTER,
-        display_name(dir),
+        display_name(dir, lang),
         FontId::proportional(13.0),
-        text_color(selected, response.hovered()),
+        text_color(selected, response.hovered(), pal),
     );
 
     if response.clicked() {
@@ -342,59 +360,62 @@ fn draw_triangle(painter: &Painter, center: Pos2, expanded: bool, color: Color32
     painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
-fn paint_row_bg(ui: &Ui, rect: Rect, hovered: bool, selected: bool) {
+fn paint_row_bg(ui: &Ui, rect: Rect, hovered: bool, selected: bool, pal: &Palette) {
     let color = if selected {
-        Color32::from_rgb(38, 78, 130)
+        pal.accent_soft
     } else if hovered {
-        Color32::from_gray(58)
+        pal.hover
     } else {
         return;
     };
     ui.painter().rect_filled(rect.shrink(1.0), 2.0, color);
 }
 
-fn text_color(selected: bool, hovered: bool) -> Color32 {
-    if selected || hovered {
-        Color32::WHITE
-    } else {
-        Color32::from_gray(215)
-    }
+fn text_color(_selected: bool, _hovered: bool, pal: &Palette) -> Color32 {
+    pal.text
 }
 
 /// 手绘文件夹图标，避免 emoji 在不同平台样式不一致。
-fn draw_folder_icon(painter: &Painter, center: Pos2, open: bool) {
+fn draw_folder_icon(
+    painter: &Painter,
+    center: Pos2,
+    open: bool,
+    _selected: bool,
+    pal: &Palette,
+) {
     let w = 13.0;
     let h = 10.0;
     let left = center.x - w / 2.0;
     let top = center.y - h / 2.0 + 1.0;
-    let fill = if open {
-        Color32::from_rgb(255, 192, 82)
-    } else {
-        Color32::from_rgb(226, 172, 62)
-    };
+    let fill = if open { pal.folder_open } else { pal.folder };
     let tab = Rect::from_min_size(pos2(left, top), vec2(w * 0.55, 3.0));
     let body = Rect::from_min_size(pos2(left, top + 2.5), vec2(w, h - 2.5));
     painter.rect_filled(tab, 1.0, fill);
     painter.rect_filled(body, 1.0, fill);
-    painter.rect_stroke(body, 1.0_f32, Stroke::new(0.6_f32, Color32::from_rgb(150, 110, 40)));
+    painter.rect_stroke(
+        body,
+        1.0_f32,
+        Stroke::new(0.6_f32, pal.folder_stroke),
+    );
 }
 
-fn display_name(dir: &Path) -> String {
+fn display_name(dir: &Path, lang: Lang) -> String {
     if let Some(name) = dir.file_name() {
         return name.to_string_lossy().to_string();
     }
     let s = dir.to_string_lossy();
     #[cfg(windows)]
     if s.len() == 3 && s.as_bytes()[1] == b':' {
-        let letter = s.chars().next().unwrap_or('C');
-        return if drive_type(dir) == 4 {
-            format!("网络位置 ({}:)", letter)
+        let letter = s.chars().next().unwrap_or('C').to_string();
+        let key = if drive_type(dir) == 4 {
+            K::SidebarNetwork
         } else {
-            format!("本地磁盘 ({}:)", letter)
+            K::SidebarLocalDisk
         };
+        return lang.tr_args(key, &[("letter", letter.as_str())]);
     }
     if s == "/" {
-        "根目录 (/)".to_string()
+        lang.tr(K::SidebarRoot).to_string()
     } else {
         s.to_string()
     }

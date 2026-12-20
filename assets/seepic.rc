@@ -1,0 +1,3 @@
+// SeePic 应用图标（选中方案：01 瞳框 / IRIS FRAME）
+// 1 = 图标资源 ID，图标文件相对于 assets/ 目录（由 build.rs 通过 -I 传入）。
+1 ICON "seepic.ico"

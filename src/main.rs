@@ -2,8 +2,12 @@ mod app;
 mod config;
 mod decode;
 mod gallery;
+mod i18n;
 mod loader;
+mod settings;
+mod shortcuts;
 mod sidebar;
+mod theme;
 mod thumbs;
 
 use eframe::egui;
@@ -11,6 +15,9 @@ use eframe::egui;
 /// 静态嵌入的中文界面字体（GB2312 常用字子集，由微软雅黑子集化而来，1.8MB）。
 /// 使用 `FontData::from_static` 借用静态数据，避免运行时读盘 + 多份拷贝。
 const CN_FONT_BYTES: &[u8] = include_bytes!("../assets/ui_font_gb.ttf");
+
+/// 运行时窗口 / 任务栏图标（选中标识：01 瞳框 IRIS FRAME，256×256 RGBA）。
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/seepic-256.png");
 
 fn main() {
     // 命令行参数：第一个非开关参数视为要打开的图片/目录路径
@@ -22,12 +29,18 @@ fn main() {
         }
     }
 
-    let mut app = app::App::new(initial_path);
+    let app = app::App::new(initial_path);
+    let title = app.window_title();
 
-    let viewport = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1200.0, 760.0])
         .with_min_inner_size([640.0, 420.0])
-        .with_title("SeePic - 图片浏览器");
+        .with_title(&title);
+
+    // 窗口与任务栏图标：优先使用嵌入的「镜头 p」标识；PNG 损坏时保持默认图标。
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(APP_ICON_PNG) {
+        viewport = viewport.with_icon(icon);
+    }
 
     let native_options = eframe::NativeOptions {
         viewport,
@@ -39,8 +52,8 @@ fn main() {
         native_options,
         Box::new(move |cc| {
             setup_chinese_fonts(&cc.egui_ctx);
-            // 暗色主题只需在启动时设置一次，避免每帧重建 Style
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            // 应用配置中的主题、强调色与界面缩放（之后在首选项点击“应用/确定”时重新应用）
+            theme::apply(&cc.egui_ctx, app.config());
             Ok(Box::new(app))
         }),
     );

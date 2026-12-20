@@ -5,9 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
-/// 缩略图纹理缓存上限（256px RGBA 纹理约 256KB/张，同时驻留 GPU/驱动侧）
-const MAX_CACHE: usize = 240;
-
 /// 后台解码出的缩略图像素
 struct ThumbPixels {
     path: PathBuf,
@@ -30,10 +27,13 @@ pub struct ThumbCache {
     order: VecDeque<PathBuf>,
     /// 正在请求中的路径，避免重复入队
     inflight: HashMap<PathBuf, ()>,
+    /// 缓存上限（可在设置中调整）
+    max_cache: usize,
 }
 
 impl ThumbCache {
-    pub fn new() -> Self {
+    pub fn with_capacity(max_cache: usize) -> Self {
+        let max_cache = max_cache.max(8);
         let (req_tx, req_rx): (Sender<PathBuf>, Receiver<PathBuf>) = mpsc::channel();
         let (ev_tx, ev_rx): (Sender<ThumbEvent>, Receiver<ThumbEvent>) = mpsc::channel();
         thread::spawn(move || {
@@ -53,7 +53,14 @@ impl ThumbCache {
             cache: HashMap::new(),
             order: VecDeque::new(),
             inflight: HashMap::new(),
+            max_cache,
         }
+    }
+
+    /// 调整缓存上限（立即按 LRU 淘汰超出部分）
+    pub fn set_capacity(&mut self, max_cache: usize) {
+        self.max_cache = max_cache.max(8);
+        self.evict_if_needed();
     }
 
     /// 请求生成缩略图（若未缓存且不在队列中）
@@ -66,13 +73,13 @@ impl ThumbCache {
     }
 
     /// UI 线程轮询：分配纹理并入缓存
-    pub fn poll(&mut self, cc: eframe::egui::Context) {
+    pub fn poll(&mut self, cc: eframe::egui::Context, options: egui::TextureOptions) {
         loop {
             let event = self.rx.try_recv().ok();
             match event {
                 Some(ThumbEvent::Done(pixels)) => {
                     // 零拷贝：缩略图解码结果全不透明，直接复用像素缓冲转成 ColorImage
-                    let color = crate::loader::rgba_bytes_to_color_image(
+                    let (color, _) = crate::loader::rgba_bytes_to_color_image(
                         pixels.width,
                         pixels.height,
                         pixels.pixels,
@@ -80,7 +87,7 @@ impl ThumbCache {
                     let tex = cc.load_texture(
                         &format!("thumb_{}", pixels.path.display()),
                         color,
-                        egui::TextureOptions::LINEAR,
+                        options,
                     );
                     let existed = self.cache.contains_key(&pixels.path);
                     self.cache.insert(pixels.path.clone(), tex);
@@ -99,7 +106,7 @@ impl ThumbCache {
     }
 
     fn evict_if_needed(&mut self) {
-        while self.cache.len() > MAX_CACHE {
+        while self.cache.len() > self.max_cache {
             if let Some(old) = self.order.pop_front() {
                 self.cache.remove(&old);
             } else {
@@ -124,6 +131,12 @@ impl ThumbCache {
     /// 是否还有缩略图在后台生成中（用于持续请求重绘）
     pub fn has_inflight(&self) -> bool {
         !self.inflight.is_empty()
+    }
+
+    /// 清空已缓存的纹理（纹理采样选项变化时调用，后台生成中的任务继续使用新选项入缓存）
+    pub fn clear(&mut self) {
+        self.cache.clear();
+        self.order.clear();
     }
 }
 

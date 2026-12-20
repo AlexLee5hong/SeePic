@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="SeePic 瞳框标志">
+  <defs>
+    <linearGradient id="a-tile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1B2230"/><stop offset="1" stop-color="#0A0D13"/></linearGradient>
+    <radialGradient id="a-glow" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#FFB23E" stop-opacity="0.36"/><stop offset="0.62" stop-color="#FFB23E" stop-opacity="0.10"/><stop offset="1" stop-color="#FFB23E" stop-opacity="0"/></radialGradient>
+    <linearGradient id="a-iris" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#FFD67A"/><stop offset="0.55" stop-color="#FFB23E"/><stop offset="1" stop-color="#F08A1C"/></linearGradient>
+    <linearGradient id="a-eye" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FCF8EF"/><stop offset="1" stop-color="#EDE4D2"/></linearGradient>
+    <clipPath id="a-iris-clip"><circle cx="258" cy="256" r="96"/></clipPath>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#a-tile)"/>
+  <circle cx="256" cy="256" r="226" fill="url(#a-glow)"/>
+  <rect x="4" y="4" width="504" height="504" rx="112" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="8"/>
+  
+    <g fill="none" stroke="#F4EEE2" stroke-width="11" stroke-linecap="round" opacity="0.55">
+      <path d="M 58 106 V 80 A 22 22 0 0 1 80 58 H 106"/>
+      <path d="M 406 58 H 432 A 22 22 0 0 1 454 80 V 106"/>
+      <path d="M 454 406 V 432 A 22 22 0 0 1 432 454 H 406"/>
+      <path d="M 106 454 H 80 A 22 22 0 0 1 58 432 V 406"/>
+    </g>
+  <path d="M 60 256 C 120 170, 188 130, 256 130 C 324 130, 392 170, 452 256 C 392 342, 324 382, 256 382 C 188 382, 120 342, 60 256 Z" fill="url(#a-eye)"/>
+  <circle cx="258" cy="256" r="96" fill="url(#a-iris)"/>
+  <g clip-path="url(#a-iris-clip)">
+    <path d="M 306.5 284.0 L 296.2 341.9" fill="none" stroke="#0C1017" stroke-opacity="0.38" stroke-width="5.5" stroke-linecap="round"/><path d="M 258.0 312.0 L 202.7 332.0" fill="none" stroke="#0C1017" stroke-opacity="0.38" stroke-width="5.5" stroke-linecap="round"/><path d="M 209.5 284.0 L 164.5 246.2" fill="none" stroke="#0C1017" stroke-opacity="0.38" stroke-width="5.5" stroke-linecap="round"/><path d="M 209.5 228.0 L 219.8 170.1" fill="none" stroke="#0C1017" stroke-opacity="0.38" stroke-width="5.5" stroke-linecap="round"/><path d="M 258.0 200.0 L 313.3 180.0" fill="none" stroke="#0C1017" stroke-opacity="0.38" stroke-width="5.5" stroke-linecap="round"/><path d="M 306.5 228.0 L 351.5 265.8" fill="none" stroke="#0C1017" stroke-opacity="0.38" stroke-width="5.5" stroke-linecap="round"/>
+    <polygon points="298.7,279.5 258.0,303.0 217.3,279.5 217.3,232.5 258.0,209.0 298.7,232.5" fill="#0C1017" stroke="#0C1017" stroke-width="14" stroke-linejoin="round"/>
+  </g>
+  <circle cx="258" cy="256" r="96" fill="none" stroke="#0C1017" stroke-opacity="0.25" stroke-width="5"/>
+  <path d="M 225.0 199.0 C 230.0 219.0, 230.0 219.0, 250.0 224.0 C 230.0 229.0, 230.0 229.0, 225.0 249.0 C 220.0 229.0, 220.0 229.0, 200.0 224.0 C 220.0 219.0, 220.0 219.0, 225.0 199.0 Z" fill="#FFF9EE" />
+  <circle cx="236" cy="270" r="7" fill="#FFF9EE" opacity="0.9"/>
+</svg>

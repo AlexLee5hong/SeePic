@@ -1,7 +1,11 @@
-use crate::config::Config;
-use crate::gallery::Gallery;
-use crate::loader::{ImageLoader, Loaded};
+use crate::config::{Config, NavMode, PanelPosition};
+use crate::gallery::{sibling_dir_with_images, Gallery};
+use crate::i18n::{K, Lang};
+use crate::loader::{image_texture_options, ImageLoadParams, ImageLoader, Loaded};
+use crate::settings::{self, SettingsResult, SettingsUi};
+use crate::shortcuts::{self, Action};
 use crate::sidebar::SidebarState;
+use crate::theme::{self, Palette};
 use crate::thumbs::ThumbCache;
 use egui::*;
 use std::path::{Path, PathBuf};
@@ -43,15 +47,16 @@ enum EditMode {
 pub struct App {
     gallery: Gallery,
     config: Config,
+    lang: Lang,
+    pal: Palette,
     loader: ImageLoader,
     thumbs: ThumbCache,
     sidebar_state: SidebarState,
-    /// 目录树根目录
     /// 侧边栏是否可见
     show_sidebar: bool,
     loaded: Option<Loaded>,
     loading: bool,
-    load_error: Option<String>,
+    load_error: bool,
 
     // 视图状态
     fit_mode: FitMode,
@@ -102,18 +107,29 @@ pub struct App {
     cached_screen_size: Vec2,
     /// 中央面板的实际显示区域（用于居中/裁剪坐标换算）
     viewport_rect: Rect,
-    /// 图片墙单个缩略图尺寸（Ctrl+滚轮调整）
-    wall_cell: f32,
+    /// 图片墙视图下把当前选中缩略图滚动到可见区域
+    wall_scroll_pending: bool,
     /// 启动时是否已完成首帧初始化加载
     startup_done: bool,
+
+    // 首选项窗口
+    settings_ui: SettingsUi,
+    /// 待确认的删除操作：(是否永久删除, 目标文件)
+    confirm_delete: Option<(bool, PathBuf)>,
+    /// 上次发送给窗口标题栏的文本（仅在变化时发送命令）
+    last_title: String,
 }
 
 impl App {
     pub fn new(initial_path: Option<String>) -> Self {
-        let config = Config::load();
+        let mut config = Config::load();
+        // 清理配置文件中被固定键占用或相互冲突的自定义快捷键
+        shortcuts::sanitize_config(&mut config);
+        let lang = Lang::from_config(&config.language);
+        let pal = Palette::from_config(&config);
         let show_panel = config.show_panel;
         let (dir, file) = resolve_initial_path(initial_path.as_deref());
-        let mut gallery = Gallery::new(dir);
+        let mut gallery = Gallery::with_sort(dir, config.sort_mode);
         if let Some(f) = &file {
             if let Some(pos) = gallery.files.iter().position(|p| p == f) {
                 gallery.index = pos;
@@ -125,17 +141,20 @@ impl App {
         } else {
             View::Wall
         };
+        let thumbs = ThumbCache::with_capacity(config.thumb_cache_size);
 
-        Self {
+        let mut app = Self {
             gallery,
             config,
+            lang,
+            pal,
             loader: ImageLoader::new(),
-            thumbs: ThumbCache::new(),
+            thumbs,
             sidebar_state: SidebarState::default(),
             show_sidebar: true,
             loaded: None,
             loading: false,
-            load_error: None,
+            load_error: false,
             fit_mode: FitMode::Window,
             zoom: 1.0,
             pan: Vec2::ZERO,
@@ -172,9 +191,67 @@ impl App {
             pending_toggle_sidebar: false,
             cached_screen_size: Vec2::ZERO,
             viewport_rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0)),
-            wall_cell: 180.0,
+            wall_scroll_pending: false,
             startup_done: false,
+            settings_ui: SettingsUi::default(),
+            confirm_delete: None,
+            last_title: String::new(),
+        };
+        app.last_title = app.window_title();
+        app
+    }
+
+    /// 已加载的配置（主题初始化等使用）
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// 窗口标题（根据设置决定是否附带当前图片/目录信息）
+    pub fn window_title(&self) -> String {
+        let base = self.lang.tr(K::AppTitle);
+        if !self.config.window_title_info {
+            return base.to_string();
         }
+        if self.view == View::Gallery {
+            if let Some(l) = &self.loaded {
+                let name = l
+                    .path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if !name.is_empty() {
+                    return format!(
+                        "{} ({}/{}) - {}",
+                        name,
+                        self.gallery.index + 1,
+                        self.gallery.len().max(1),
+                        base
+                    );
+                }
+            }
+        }
+        let dir_name = self
+            .gallery
+            .dir
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| self.gallery.dir.display().to_string());
+        if dir_name.is_empty() {
+            return base.to_string();
+        }
+        format!("{} ({}) - {}", dir_name, self.gallery.len(), base)
+    }
+
+    fn load_params(&self) -> ImageLoadParams {
+        ImageLoadParams {
+            scale_filter: self.config.scale_filter,
+            smooth_upscaling: self.config.smooth_upscaling,
+            mipmaps: self.config.mipmaps,
+        }
+    }
+
+    fn thumb_texture_options(&self) -> TextureOptions {
+        image_texture_options(self.config.smooth_upscaling, self.config.mipmaps)
     }
 
     /// 加载当前图片
@@ -184,13 +261,14 @@ impl App {
             None => {
                 self.loaded = None;
                 self.loading = false;
-                self.load_error = None;
+                self.load_error = false;
                 return;
             }
         };
         self.loading = true;
-        self.load_error = None;
-        self.loader.request(path, cc.clone());
+        self.load_error = false;
+        let params = self.load_params();
+        self.loader.request(path, cc.clone(), params);
         // 重置视图状态
         self.zoom = 1.0;
         self.pan = Vec2::ZERO;
@@ -208,18 +286,16 @@ impl App {
                 }
                 self.loaded = Some(loaded);
                 self.loading = false;
-                self.load_error = None;
+                self.load_error = false;
                 cc.request_repaint();
             }
             None => {
                 // 有请求但没拿到结果：检查是否加载失败（loader 内部已打印日志）
-                if self.loading {
-                    // 若请求已发出且无新图，尝试检测失败
-                    if self.loader.failed() {
-                        self.loading = false;
-                        self.load_error = Some("图片加载失败（格式不支持或文件损坏）".to_string());
-                        cc.request_repaint();
-                    }
+                if self.loading && self.loader.failed() {
+                    self.loading = false;
+                    self.load_error = true;
+                    self.loaded = None;
+                    cc.request_repaint();
                 }
             }
         }
@@ -234,23 +310,117 @@ impl App {
         self.pan = Vec2::ZERO;
     }
 
-    /// 设置状态消息
-    fn set_status(&mut self, msg: String) {
+    // ───────────────────────────── 状态消息 ─────────────────────────────
+
+    fn set_status_text(&mut self, msg: String) {
         self.status_message = Some(msg);
         self.status_timer = 3.0;
     }
 
+    fn set_status(&mut self, key: K) {
+        let msg = self.lang.tr(key).to_string();
+        self.set_status_text(msg);
+    }
+
+    fn set_status_args(&mut self, key: K, args: &[(&str, &str)]) {
+        let msg = self.lang.tr_args(key, args);
+        self.set_status_text(msg);
+    }
+
+    fn set_status_err(&mut self, key: K, err: &str) {
+        let msg = self.lang.tr_args(key, &[("err", err)]);
+        self.set_status_text(msg);
+    }
+
+    // ───────────────────────────── 目录与导航 ─────────────────────────────
+
     /// 打开目录（默认进入图片墙视图）
-    fn open_directory(&mut self, dir: PathBuf, _cc: &Context) {
-        self.gallery = Gallery::new(dir);
+    fn open_directory(&mut self, dir: PathBuf) {
+        self.gallery = Gallery::with_sort(dir, self.config.sort_mode);
         self.slideshow = false;
+        self.slideshow_timer = 0.0;
         self.view = View::Wall;
         self.loaded = None;
         self.loading = false;
-        self.load_error = None;
+        self.load_error = false;
         self.edit_mode = EditMode::None;
         self.crop_start = None;
         self.crop_current = None;
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+        self.fit_mode = FitMode::Window;
+        self.wall_scroll_pending = false;
+    }
+
+    /// 切换到同级的另一个目录（保持当前视图和幻灯片状态）
+    fn replace_directory(&mut self, dir: PathBuf, select_last: bool, cc: &Context) {
+        let mut gallery = Gallery::with_sort(dir, self.config.sort_mode);
+        if select_last && !gallery.files.is_empty() {
+            gallery.last();
+        }
+        let was_gallery = self.view == View::Gallery;
+        self.gallery = gallery;
+        self.loaded = None;
+        self.loading = false;
+        self.load_error = false;
+        self.edit_mode = EditMode::None;
+        self.crop_start = None;
+        self.crop_current = None;
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+        self.fit_mode = FitMode::Window;
+        self.wall_scroll_pending = true;
+        if was_gallery {
+            self.load_current(cc);
+        }
+    }
+
+    /// 切换到当前目录里的上/下一张（索引步进）
+    fn step_image(&mut self, delta: i32, cc: &Context) {
+        if delta > 0 {
+            self.gallery.next();
+        } else if delta < 0 {
+            self.gallery.prev();
+        } else {
+            return;
+        }
+        self.after_index_jump(cc);
+    }
+
+    fn after_index_jump(&mut self, cc: &Context) {
+        if self.view == View::Gallery {
+            self.load_current(cc);
+        } else {
+            self.wall_scroll_pending = true;
+        }
+    }
+
+    /// 按「到达边界时的行为」设置导航；`from_slideshow` 为 true 时受“循环播放幻灯片”控制。
+    fn navigate(&mut self, delta: i32, cc: &Context, from_slideshow: bool) {
+        if delta == 0 || self.gallery.files.is_empty() {
+            return;
+        }
+        let n = self.gallery.len() as i32;
+        let idx = self.gallery.index as i32;
+        let target = idx + delta;
+        if target >= 0 && target < n {
+            self.step_image(delta, cc);
+            return;
+        }
+        if from_slideshow && !self.config.slideshow_loop {
+            self.slideshow = false;
+            self.slideshow_timer = 0.0;
+            return;
+        }
+        match self.config.nav_mode {
+            NavMode::Stop => {}
+            NavMode::Loop => self.step_image(delta, cc),
+            NavMode::NextFolder => {
+                if let Some(dir) = sibling_dir_with_images(&self.gallery.dir, delta) {
+                    self.replace_directory(dir, delta < 0, cc);
+                }
+            }
+        }
     }
 
     /// 打开单图视图（当前选中项）；图片未变化时保留已加载内容
@@ -268,57 +438,53 @@ impl App {
     /// 执行待处理动作
     fn run_pending(&mut self, cc: &Context) {
         if let Some(delta) = self.pending_nav.take() {
-            match delta {
-                1 => self.gallery.next(),
-                -1 => self.gallery.prev(),
-                _ => {}
-            }
-            if self.view == View::Gallery {
-                self.load_current(cc);
-            }
+            self.navigate(delta, cc, false);
         }
         if self.pending_first {
             self.pending_first = false;
             self.gallery.first();
-            if self.view == View::Gallery {
-                self.load_current(cc);
-            }
+            self.after_index_jump(cc);
         }
         if self.pending_last {
             self.pending_last = false;
             self.gallery.last();
-            if self.view == View::Gallery {
-                self.load_current(cc);
-            }
+            self.after_index_jump(cc);
         }
         if self.pending_shuffle {
             self.pending_shuffle = false;
             self.gallery.toggle_shuffle();
-            if self.view == View::Gallery {
-                self.load_current(cc);
-            }
+            self.after_index_jump(cc);
         }
         if let Some(deg) = self.pending_rotate.take() {
             if self.view != View::Gallery {
                 // 图片墙视图下忽略编辑操作
-            } else if let Some(loaded) = &self.loaded {
-                let path = loaded.path.clone();
-                match rotate_image_file(&path, deg) {
+            } else if let Some(path) = self.loaded.as_ref().map(|l| l.path.clone()) {
+                let quality = self.config.jpeg_quality;
+                match rotate_image_file(&path, deg, quality) {
                     Ok(()) => {
-                        self.set_status(format!("已旋转 {deg}°"));
+                        let deg_text = deg.to_string();
+                        self.set_status_args(K::StatusRotated, &[("deg", &deg_text)]);
                         self.load_current(cc);
                     }
-                    Err(e) => self.set_status(format!("旋转失败: {e}")),
+                    Err(e) => self.set_status_err(K::StatusRotateFailed, &e),
                 }
             }
         }
         if self.pending_delete_trash {
             self.pending_delete_trash = false;
-            self.delete_current(cc, false);
+            if self.config.confirm_trash {
+                self.request_delete(false);
+            } else {
+                self.delete_current(cc, false);
+            }
         }
         if self.pending_delete_perm {
             self.pending_delete_perm = false;
-            self.delete_current(cc, true);
+            if self.config.confirm_delete {
+                self.request_delete(true);
+            } else {
+                self.delete_current(cc, true);
+            }
         }
         if self.pending_save {
             self.pending_save = false;
@@ -342,28 +508,31 @@ impl App {
         }
         if let Some((w, h)) = self.pending_resize.take() {
             if self.view == View::Gallery {
-                if let Some(loaded) = &self.loaded {
-                    let path = loaded.path.clone();
-                    match resize_image_file(&path, w, h) {
+                if let Some(path) = self.loaded.as_ref().map(|l| l.path.clone()) {
+                    let filter = self.config.scale_filter;
+                    let quality = self.config.jpeg_quality;
+                    match resize_image_file(&path, w, h, filter, quality) {
                         Ok(()) => {
-                            self.set_status(format!("已缩放到 {w}x{h}"));
+                            let ws = w.to_string();
+                            let hs = h.to_string();
+                            self.set_status_args(K::StatusResized, &[("w", &ws), ("h", &hs)]);
                             self.load_current(cc);
                         }
-                        Err(e) => self.set_status(format!("缩放失败: {e}")),
+                        Err(e) => self.set_status_err(K::StatusResizeFailed, &e),
                     }
                 }
             }
         }
         if let Some(rect) = self.pending_crop.take() {
             if self.view == View::Gallery {
-                if let Some(loaded) = &self.loaded {
-                    let path = loaded.path.clone();
-                    match crop_image_file(&path, rect) {
+                if let Some(path) = self.loaded.as_ref().map(|l| l.path.clone()) {
+                    let quality = self.config.jpeg_quality;
+                    match crop_image_file(&path, rect, quality) {
                         Ok(()) => {
-                            self.set_status("已裁剪".to_string());
+                            self.set_status(K::StatusCropped);
                             self.load_current(cc);
                         }
-                        Err(e) => self.set_status(format!("裁剪失败: {e}")),
+                        Err(e) => self.set_status_err(K::StatusCropFailed, &e),
                     }
                 }
             }
@@ -376,13 +545,13 @@ impl App {
             }
         }
         if let Some(dir) = self.pending_folder_open.take() {
-            self.open_directory(dir, cc);
+            self.open_directory(dir);
         }
         if self.pending_up_dir {
             self.pending_up_dir = false;
             if let Some(parent) = self.gallery.dir.parent() {
                 let dir = parent.to_path_buf();
-                self.open_directory(dir, cc);
+                self.open_directory(dir);
             }
         }
         if self.pending_toggle_sidebar {
@@ -391,27 +560,28 @@ impl App {
         }
     }
 
-    /// 删除当前图片（图片墙视图按选中缩略图，单图视图按已加载图片）
-    fn delete_to_trash(&mut self, cc: &Context) {
-        self.delete_current(cc, false);
+    // ───────────────────────────── 删除 ─────────────────────────────
+
+    fn current_delete_path(&self) -> Option<PathBuf> {
+        match self.view {
+            View::Wall => self.gallery.current().cloned(),
+            View::Gallery => self.loaded.as_ref().map(|l| l.path.clone()),
+        }
     }
 
-    /// 永久删除
-    fn delete_permanent(&mut self, cc: &Context) {
-        self.delete_current(cc, true);
+    fn request_delete(&mut self, permanent: bool) {
+        if let Some(path) = self.current_delete_path() {
+            self.confirm_delete = Some((permanent, path));
+        }
     }
 
     fn delete_current(&mut self, cc: &Context, permanent: bool) {
-        let path = match self.view {
-            View::Wall => match self.gallery.current() {
-                Some(p) => p.clone(),
-                None => return,
-            },
-            View::Gallery => match &self.loaded {
-                Some(l) => l.path.clone(),
-                None => return,
-            },
-        };
+        if let Some(path) = self.current_delete_path() {
+            self.perform_delete(cc, path, permanent);
+        }
+    }
+
+    fn perform_delete(&mut self, cc: &Context, path: PathBuf, permanent: bool) {
         let result: Result<(), String> = if permanent {
             std::fs::remove_file(&path).map_err(|e| e.to_string())
         } else {
@@ -419,15 +589,12 @@ impl App {
         };
         match result {
             Ok(()) => {
-                self.set_status(
-                    if permanent {
-                        "已永久删除"
-                    } else {
-                        "已移到回收站"
-                    }
-                    .to_string(),
-                );
-                if let Some(real) = self.gallery.real_index() {
+                if permanent {
+                    self.set_status(K::StatusDeleted);
+                } else {
+                    self.set_status(K::StatusTrashed);
+                }
+                if let Some(real) = self.gallery.files.iter().position(|p| p == &path) {
                     self.gallery.remove_file(real);
                 }
                 self.gallery.rescan();
@@ -442,45 +609,53 @@ impl App {
                 }
                 if self.view == View::Gallery {
                     self.load_current(cc);
+                } else {
+                    self.wall_scroll_pending = true;
                 }
             }
-            Err(e) => self.set_status(format!("删除失败: {e}")),
+            Err(e) => self.set_status_err(K::StatusDeleteFailed, &e),
         }
     }
 
+    // ───────────────────────────── 保存 / 复制 / 移动 ─────────────────────────────
+
     /// 保存图片（原地覆盖）
     fn save_image(&mut self, cc: &Context) {
-        if let Some(loaded) = &self.loaded {
-            let path = loaded.path.clone();
-            match save_image_file(&path, &path) {
+        if let Some(path) = self.loaded.as_ref().map(|l| l.path.clone()) {
+            let quality = self.config.jpeg_quality;
+            match save_image_file(&path, &path, quality) {
                 Ok(()) => {
-                    self.set_status("已保存".to_string());
+                    self.set_status(K::StatusSaved);
                     self.load_current(cc);
                 }
-                Err(e) => self.set_status(format!("保存失败: {e}")),
+                Err(e) => self.set_status_err(K::StatusSaveFailed, &e),
             }
         }
     }
 
     /// 另存为
     fn save_as(&mut self) {
-        if let Some(loaded) = &self.loaded {
-            let path = loaded.path.clone();
+        if let Some(path) = self.loaded.as_ref().map(|l| l.path.clone()) {
             let default_name = path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("image")
                 .to_string();
+            let filter_name = self.lang.tr(K::FileFilterImages);
             if let Some(save_path) = rfd::FileDialog::new()
                 .set_file_name(format!("{default_name}.png"))
-                .add_filter("PNG", &["png"])
+                .add_filter(filter_name, &["png"])
                 .add_filter("JPEG", &["jpg", "jpeg"])
                 .add_filter("WebP", &["webp"])
                 .save_file()
             {
-                match save_image_file(&path, &save_path) {
-                    Ok(()) => self.set_status(format!("已另存为 {}", save_path.display())),
-                    Err(e) => self.set_status(format!("另存为失败: {e}")),
+                let quality = self.config.jpeg_quality;
+                match save_image_file(&path, &save_path, quality) {
+                    Ok(()) => {
+                        let saved = save_path.display().to_string();
+                        self.set_status_args(K::StatusSavedAs, &[("path", &saved)]);
+                    }
+                    Err(e) => self.set_status_err(K::StatusSaveAsFailed, &e),
                 }
             }
         }
@@ -488,222 +663,286 @@ impl App {
 
     /// 快速复制到目标目录
     fn quick_copy(&mut self, dest_index: usize) {
-        if let Some(loaded) = &self.loaded {
-            let path = loaded.path.clone();
+        if let Some(path) = self.loaded.as_ref().map(|l| l.path.clone()) {
             match self.config.resolve_dest(dest_index) {
                 Some(dest_dir) => {
                     if !dest_dir.is_dir() {
-                        self.set_status("目标目录不存在".to_string());
+                        self.set_status(K::StatusDestMissing);
                         return;
                     }
                     let file_name = path.file_name().unwrap_or_default();
                     let dest_path = dest_dir.join(file_name);
                     match std::fs::copy(&path, &dest_path) {
-                        Ok(_) => self.set_status(format!("已复制到 {}", dest_path.display())),
-                        Err(e) => self.set_status(format!("复制失败: {e}")),
+                        Ok(_) => {
+                            let dest = dest_path.display().to_string();
+                            self.set_status_args(K::StatusCopied, &[("path", &dest)]);
+                        }
+                        Err(e) => self.set_status_err(K::StatusCopyFailed, &e.to_string()),
                     }
                 }
-                None => self.set_status("未配置目标目录".to_string()),
+                None => self.set_status(K::StatusDestUnset),
             }
         }
     }
 
     /// 快速移动到目标目录
     fn quick_move(&mut self, dest_index: usize, cc: &Context) {
-        if let Some(loaded) = &self.loaded {
-            let path = loaded.path.clone();
+        if let Some(path) = self.loaded.as_ref().map(|l| l.path.clone()) {
             match self.config.resolve_dest(dest_index) {
                 Some(dest_dir) => {
                     if !dest_dir.is_dir() {
-                        self.set_status("目标目录不存在".to_string());
+                        self.set_status(K::StatusDestMissing);
                         return;
                     }
                     let file_name = path.file_name().unwrap_or_default();
                     let dest_path = dest_dir.join(file_name);
                     match std::fs::rename(&path, &dest_path) {
                         Ok(()) => {
-                            self.set_status(format!("已移动到 {}", dest_path.display()));
+                            let dest = dest_path.display().to_string();
+                            self.set_status_args(K::StatusMoved, &[("path", &dest)]);
                             self.gallery.rescan();
-                            self.load_current(cc);
+                            if self.view == View::Gallery {
+                                self.load_current(cc);
+                            } else {
+                                self.wall_scroll_pending = true;
+                            }
                         }
-                        Err(e) => self.set_status(format!("移动失败: {e}")),
+                        Err(e) => self.set_status_err(K::StatusMoveFailed, &e.to_string()),
                     }
                 }
-                None => self.set_status("未配置目标目录".to_string()),
+                None => self.set_status(K::StatusDestUnset),
             }
         }
     }
 
     /// 打开所在目录
     fn open_containing_dir(&mut self) {
-        if let Some(loaded) = &self.loaded {
-            let dir = loaded.path.parent().unwrap_or(Path::new("."));
-            if let Err(e) = open::that(dir) {
-                self.set_status(format!("打开目录失败: {e}"));
+        if let Some(dir) = self
+            .loaded
+            .as_ref()
+            .and_then(|l| l.path.parent())
+            .map(|p| p.to_path_buf())
+        {
+            if let Err(e) = open::that(&dir) {
+                self.set_status_err(K::StatusOpenDirFailed, &e.to_string());
             }
         }
     }
 
     /// 打开文件对话框
     fn open_file_dialog(&mut self, cc: &Context) {
+        let filter_name = self.lang.tr(K::FileFilterImages);
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Images", crate::gallery::IMAGE_EXTS)
+            .add_filter(filter_name, crate::gallery::IMAGE_EXTS)
             .pick_file()
         {
             if let Some(parent) = path.parent() {
-                self.gallery = Gallery::new(parent.to_path_buf());
+                self.gallery = Gallery::with_sort(parent.to_path_buf(), self.config.sort_mode);
                 if let Some(pos) = self.gallery.files.iter().position(|p| p == &path) {
                     self.gallery.index = pos;
                 }
                 self.view = View::Gallery;
+                self.slideshow = false;
+                self.slideshow_timer = 0.0;
                 self.load_current(cc);
             }
         }
     }
 
+    // ───────────────────────────── 输入事件 ─────────────────────────────
+
+    /// 切换缩略图面板显示（并写入配置）
+    fn toggle_thumb_panel(&mut self) {
+        self.show_panel = !self.show_panel;
+        self.config.show_panel = self.show_panel;
+        self.config.save();
+    }
+
+    fn toggle_panel(&mut self, target: Panel) {
+        if self.panel == target {
+            if target == Panel::Settings {
+                self.settings_ui.cancel();
+            }
+            self.panel = Panel::None;
+        } else {
+            self.panel = target;
+            if target == Panel::Settings {
+                self.settings_ui.begin(&self.config);
+            }
+        }
+    }
+
+    fn run_action(&mut self, action: Action, ctx: &Context) {
+        match action {
+            Action::Next => self.pending_nav = Some(1),
+            Action::Prev => self.pending_nav = Some(-1),
+            Action::First => self.pending_first = true,
+            Action::Last => self.pending_last = true,
+            Action::ToggleView => match self.view {
+                View::Wall => {
+                    if !self.gallery.files.is_empty() {
+                        self.open_single(ctx);
+                    }
+                }
+                View::Gallery => {
+                    self.view = View::Wall;
+                    self.wall_scroll_pending = true;
+                }
+            },
+            Action::Fullscreen => self.fullscreen = !self.fullscreen,
+            Action::FitCycle => {
+                let next = match self.fit_mode {
+                    FitMode::Window => FitMode::Width,
+                    FitMode::Width => FitMode::Actual,
+                    FitMode::Actual => FitMode::Window,
+                };
+                self.set_fit_mode(next);
+            }
+            Action::Slideshow => {
+                self.slideshow = !self.slideshow;
+                self.slideshow_timer = 0.0;
+            }
+            Action::Shuffle => self.pending_shuffle = true,
+            Action::Exif => self.toggle_panel(Panel::Exif),
+            Action::Help => self.toggle_panel(Panel::Help),
+            Action::Preferences => self.toggle_panel(Panel::Settings),
+            Action::Sidebar => self.pending_toggle_sidebar = true,
+            Action::QuickCopy => self.toggle_panel(Panel::QuickCopy),
+            Action::QuickMove => self.toggle_panel(Panel::QuickMove),
+        }
+    }
+
     /// 处理键盘事件
     fn handle_key_events(&mut self, ctx: &Context) {
-        if ctx.wants_keyboard_input() || self.resize_open {
-            if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                self.resize_open = false;
+        // 1. 删除确认框：只响应 Enter（确认）/ Esc（取消）
+        if let Some((permanent, path)) = self.confirm_delete.clone() {
+            let (enter, esc) = ctx.input(|i| {
+                let mut enter = false;
+                let mut esc = false;
+                for e in &i.events {
+                    if let Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } = e
+                    {
+                        if *key == Key::Enter && !modifiers.command && !modifiers.alt {
+                            enter = true;
+                        } else if *key == Key::Escape {
+                            esc = true;
+                        }
+                    }
+                }
+                (enter, esc)
+            });
+            if esc {
+                self.confirm_delete = None;
+            } else if enter {
+                self.confirm_delete = None;
+                self.perform_delete(ctx, path, permanent);
+            }
+            return;
+        }
+
+        // 2. 首选项窗口正在录入快捷键：所有按键交给录入流程（含 Esc 取消）
+        if self.panel == Panel::Settings && self.settings_ui.capture.is_some() {
+            settings::handle_capture_key(ctx, &mut self.settings_ui, self.lang);
+            return;
+        }
+
+        // 3. 首选项窗口打开时：快捷键停用，仅 Esc / P 关闭（放弃草稿）
+        //    文本输入框聚焦时不把字母 P 当作关闭快捷键。
+        if self.panel == Panel::Settings && !self.resize_open {
+            let typing = ctx.wants_keyboard_input();
+            let (esc, p) = ctx.input(|i| {
+                let esc = i.key_pressed(Key::Escape);
+                let mut p = false;
+                if !typing {
+                    for e in &i.events {
+                        if let Event::Key {
+                            key: Key::P,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } = e
+                        {
+                            if !modifiers.command && !modifiers.alt && !modifiers.shift {
+                                p = true;
+                            }
+                        }
+                    }
+                }
+                (esc, p)
+            });
+            if esc || p {
+                self.settings_ui.cancel();
                 self.panel = Panel::None;
             }
             return;
         }
-        for event in ctx.input(|i| i.events.clone()) {
+
+        // 缩放对话框打开时只响应 Esc 关闭，不处理其他快捷键
+        if self.resize_open {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.resize_open = false;
+            }
+            return;
+        }
+        // 全屏时 Esc 始终优先退出，不受输入框或面板焦点影响。
+        if self.fullscreen && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.fullscreen = false;
+            self.view = View::Wall;
+            self.slideshow = false;
+            self.edit_mode = EditMode::None;
+            self.panel = Panel::None;
+            return;
+        }
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+
+        let events = ctx.input(|i| i.events.clone());
+        for event in events {
             if let Event::Key {
                 key,
                 pressed: true,
+                repeat: false,
                 modifiers,
                 ..
             } = event
             {
                 let ctrl = modifiers.command;
                 let shift = modifiers.shift;
+                let alt = modifiers.alt;
+
+                // 快速复制/移动面板打开时，数字键优先用于选择目标目录
+                if self.panel == Panel::QuickCopy || self.panel == Panel::QuickMove {
+                    if !ctrl && !alt && !shift {
+                        let idx = match key {
+                            Key::Num1 => Some(0),
+                            Key::Num2 => Some(1),
+                            Key::Num3 => Some(2),
+                            Key::Num4 => Some(3),
+                            Key::Num5 => Some(4),
+                            Key::Num6 => Some(5),
+                            Key::Num7 => Some(6),
+                            Key::Num8 => Some(7),
+                            Key::Num9 => Some(8),
+                            _ => None,
+                        };
+                        if let Some(i) = idx {
+                            let is_copy = self.panel == Panel::QuickCopy;
+                            self.pending_quick = Some((is_copy, i));
+                            continue;
+                        }
+                    }
+                }
+
+                // 固定快捷键（不可重新绑定）
                 match key {
-                    Key::ArrowRight => self.pending_nav = Some(1),
-                    Key::ArrowLeft => self.pending_nav = Some(-1),
-                    Key::Home => self.pending_first = true,
-                    Key::End => self.pending_last = true,
-                    Key::Tab => {
-                        self.show_panel = !self.show_panel;
-                        self.config.show_panel = self.show_panel;
-                        self.config.save();
-                    }
-                    Key::Space => {
-                        let next = match self.fit_mode {
-                            FitMode::Window => FitMode::Width,
-                            FitMode::Width => FitMode::Actual,
-                            FitMode::Actual => FitMode::Window,
-                        };
-                        self.set_fit_mode(next);
-                    }
-                    // 快速复制/移动面板打开时，数字键优先用于选择目标目录
-                    Key::Num1 if !ctrl && !shift && self.panel == Panel::QuickCopy => {
-                        self.pending_quick = Some((true, 0))
-                    }
-                    Key::Num2 if !ctrl && !shift && self.panel == Panel::QuickCopy => {
-                        self.pending_quick = Some((true, 1))
-                    }
-                    Key::Num3 if !ctrl && !shift && self.panel == Panel::QuickCopy => {
-                        self.pending_quick = Some((true, 2))
-                    }
-                    Key::Num4 if !ctrl && !shift && self.panel == Panel::QuickCopy => {
-                        self.pending_quick = Some((true, 3))
-                    }
-                    Key::Num5 if !ctrl && !shift && self.panel == Panel::QuickCopy => {
-                        self.pending_quick = Some((true, 4))
-                    }
-                    Key::Num6 if !ctrl && !shift && self.panel == Panel::QuickCopy => {
-                        self.pending_quick = Some((true, 5))
-                    }
-                    Key::Num7 if !ctrl && !shift && self.panel == Panel::QuickCopy => {
-                        self.pending_quick = Some((true, 6))
-                    }
-                    Key::Num8 if !ctrl && !shift && self.panel == Panel::QuickCopy => {
-                        self.pending_quick = Some((true, 7))
-                    }
-                    Key::Num9 if !ctrl && !shift && self.panel == Panel::QuickCopy => {
-                        self.pending_quick = Some((true, 8))
-                    }
-                    Key::Num1 if !ctrl && !shift && self.panel == Panel::QuickMove => {
-                        self.pending_quick = Some((false, 0))
-                    }
-                    Key::Num2 if !ctrl && !shift && self.panel == Panel::QuickMove => {
-                        self.pending_quick = Some((false, 1))
-                    }
-                    Key::Num3 if !ctrl && !shift && self.panel == Panel::QuickMove => {
-                        self.pending_quick = Some((false, 2))
-                    }
-                    Key::Num4 if !ctrl && !shift && self.panel == Panel::QuickMove => {
-                        self.pending_quick = Some((false, 3))
-                    }
-                    Key::Num5 if !ctrl && !shift && self.panel == Panel::QuickMove => {
-                        self.pending_quick = Some((false, 4))
-                    }
-                    Key::Num6 if !ctrl && !shift && self.panel == Panel::QuickMove => {
-                        self.pending_quick = Some((false, 5))
-                    }
-                    Key::Num7 if !ctrl && !shift && self.panel == Panel::QuickMove => {
-                        self.pending_quick = Some((false, 6))
-                    }
-                    Key::Num8 if !ctrl && !shift && self.panel == Panel::QuickMove => {
-                        self.pending_quick = Some((false, 7))
-                    }
-                    Key::Num9 if !ctrl && !shift && self.panel == Panel::QuickMove => {
-                        self.pending_quick = Some((false, 8))
-                    }
-                    Key::Num1 => self.set_fit_mode(FitMode::Window),
-                    Key::Num2 => self.set_fit_mode(FitMode::Width),
-                    Key::Num3 => self.set_fit_mode(FitMode::Actual),
-                    Key::F | Key::F11 => self.fullscreen = !self.fullscreen,
-                    Key::Num0 => {
-                        if ctrl {
-                            self.pending_shuffle = true;
-                        } else {
-                            self.slideshow = !self.slideshow;
-                            self.slideshow_timer = 0.0;
-                        }
-                    }
-                    Key::I => self.panel = toggle_panel(self.panel, Panel::Exif),
-                    Key::H => self.panel = toggle_panel(self.panel, Panel::Help),
-                    Key::P => self.panel = toggle_panel(self.panel, Panel::Settings),
-                    Key::C if !ctrl => self.panel = toggle_panel(self.panel, Panel::QuickCopy),
-                    Key::M if !ctrl => self.panel = toggle_panel(self.panel, Panel::QuickMove),
-                    Key::Enter => {
-                        if self.view == View::Wall {
-                            if !self.gallery.files.is_empty() {
-                                self.open_single(ctx);
-                            }
-                        } else {
-                            self.view = View::Wall;
-                        }
-                    }
-                    Key::Backspace => self.pending_up_dir = true,
-                    Key::OpenBracket => self.pending_toggle_sidebar = true,
-                    Key::Delete => {
-                        if shift {
-                            self.pending_delete_perm = true;
-                        } else {
-                            self.pending_delete_trash = true;
-                        }
-                    }
-                    Key::S if ctrl && shift => self.pending_save_as = true,
-                    Key::S if ctrl => self.pending_save = true,
-                    Key::O if ctrl => self.pending_open_file = true,
-                    Key::D if ctrl => self.pending_open_dir = true,
-                    Key::L if ctrl => self.pending_rotate = Some(-90),
-                    Key::R if ctrl => self.pending_rotate = Some(90),
-                    Key::X => {
-                        self.edit_mode = if self.edit_mode == EditMode::Crop {
-                            EditMode::None
-                        } else {
-                            EditMode::Crop
-                        };
-                        self.crop_start = None;
-                        self.crop_current = None;
-                    }
-                    Key::R if !ctrl => self.resize_open = true,
                     Key::Escape => {
                         if self.panel != Panel::None {
                             self.panel = Panel::None;
@@ -715,18 +954,106 @@ impl App {
                             self.fullscreen = false;
                         } else if self.view == View::Gallery {
                             self.view = View::Wall;
+                            self.wall_scroll_pending = true;
                         }
+                        continue;
+                    }
+                    Key::Tab if !ctrl && !alt && !shift => {
+                        self.toggle_thumb_panel();
+                        continue;
+                    }
+                    Key::Backspace if !ctrl && !alt && !shift => {
+                        self.pending_up_dir = true;
+                        continue;
+                    }
+                    Key::Delete if !ctrl && !alt => {
+                        if shift {
+                            self.pending_delete_perm = true;
+                        } else {
+                            self.pending_delete_trash = true;
+                        }
+                        continue;
+                    }
+                    Key::F11 if !ctrl && !alt && !shift => {
+                        self.fullscreen = !self.fullscreen;
+                        continue;
+                    }
+                    Key::Num1 | Key::Num2 | Key::Num3 if !ctrl && !alt && !shift => {
+                        if self.view == View::Gallery {
+                            let mode = match key {
+                                Key::Num1 => FitMode::Window,
+                                Key::Num2 => FitMode::Width,
+                                _ => FitMode::Actual,
+                            };
+                            self.set_fit_mode(mode);
+                        }
+                        continue;
+                    }
+                    Key::X if !ctrl && !alt && !shift => {
+                        if self.view == View::Gallery {
+                            self.edit_mode = if self.edit_mode == EditMode::Crop {
+                                EditMode::None
+                            } else {
+                                EditMode::Crop
+                            };
+                            self.crop_start = None;
+                            self.crop_current = None;
+                        }
+                        continue;
+                    }
+                    Key::R if !ctrl && !alt && !shift => {
+                        if self.view == View::Gallery {
+                            self.resize_open = true;
+                        }
+                        continue;
                     }
                     _ => {}
+                }
+
+                // 固定 Ctrl 组合（编辑 / 文件）
+                if ctrl {
+                    match key {
+                        Key::S if shift => {
+                            self.pending_save_as = true;
+                            continue;
+                        }
+                        Key::S => {
+                            self.pending_save = true;
+                            continue;
+                        }
+                        Key::O => {
+                            self.pending_open_file = true;
+                            continue;
+                        }
+                        Key::D => {
+                            self.pending_open_dir = true;
+                            continue;
+                        }
+                        Key::L => {
+                            self.pending_rotate = Some(-90);
+                            continue;
+                        }
+                        Key::R => {
+                            self.pending_rotate = Some(90);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // 可自定义快捷键
+                if let Some(action) = shortcuts::match_action(&self.config, key, modifiers) {
+                    self.run_action(action, ctx);
                 }
             }
         }
     }
 
-    /// 处理滚轮：单图视图下 Ctrl+滚轮缩放 / 普通滚轮翻图；图片墙下 Ctrl+滚轮调整缩略图大小
+    /// 处理滚轮：根据设置决定滚轮是翻图还是缩放；图片墙下 Ctrl+滚轮调整缩略图大小
     fn handle_scroll(&mut self, ctx: &Context) {
         if self.panel != Panel::None
             || self.resize_open
+            || self.confirm_delete.is_some()
             || !ctx.input(|i| {
                 i.pointer
                     .hover_pos()
@@ -736,44 +1063,61 @@ impl App {
             return;
         }
         let scroll = ctx.input(|i| i.raw_scroll_delta.y);
+        if scroll == 0.0 {
+            return;
+        }
         let ctrl = ctx.input(|i| i.modifiers.command);
         if self.view == View::Wall {
-            if scroll != 0.0 && ctrl {
+            if ctrl {
                 let step = if scroll > 0.0 { 12.0 } else { -12.0 };
-                self.wall_cell = (self.wall_cell + step).clamp(90.0, 320.0);
+                self.config.wall_cell = (self.config.wall_cell + step).clamp(90.0, 320.0);
+                self.config.save();
+                // 阻止同一事件继续滚动图片墙
+                ctx.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
             }
             return;
         }
-        if scroll != 0.0 {
-            if ctrl {
-                let factor = if scroll > 0.0 { 1.1 } else { 1.0 / 1.1 };
-                let old_scale = self
-                    .loaded
-                    .as_ref()
-                    .map(|l| {
-                        self.compute_scale(
-                            self.viewport_rect.size(),
-                            vec2(l.width as f32, l.height as f32),
-                        )
-                        .x
-                    })
-                    .unwrap_or(self.zoom);
-                let new_scale = (old_scale * factor).clamp(0.05, 20.0);
-                if let Some(pointer) = ctx.input(|i| i.pointer.hover_pos()) {
-                    let offset = pointer - self.viewport_rect.center();
-                    self.pan = offset - (offset - self.pan) * (new_scale / old_scale.max(0.0001));
-                }
-                self.zoom = new_scale;
-                self.fit_mode = FitMode::Actual;
-            } else {
-                // 上滚 = 上一张，下滚 = 下一张
-                if scroll > 0.0 {
-                    self.pending_nav = Some(-1);
-                } else {
-                    self.pending_nav = Some(1);
-                }
-            }
+        // 单图视图：wheel_zooms=false 时 Ctrl+滚轮缩放、普通滚轮翻图；true 时相反
+        let zooming = if self.config.wheel_zooms { !ctrl } else { ctrl };
+        if zooming {
+            self.zoom_at_pointer(ctx, scroll > 0.0);
+        } else if scroll > 0.0 {
+            // 上滚 = 上一张，下滚 = 下一张
+            self.pending_nav = Some(-1);
+        } else {
+            self.pending_nav = Some(1);
         }
+        // 滚轮已用于缩放/翻图，不再传递给底层滚动区域
+        ctx.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+    }
+
+    fn zoom_at_pointer(&mut self, ctx: &Context, up: bool) {
+        let step = self.config.zoom_step.clamp(0.05, 1.0);
+        let old_scale = self
+            .loaded
+            .as_ref()
+            .map(|l| {
+                self.compute_scale(
+                    self.viewport_rect.size(),
+                    vec2(l.width as f32, l.height as f32),
+                )
+                .x
+            })
+            .unwrap_or(self.zoom);
+        let new_scale = if self.config.zoom_absolute {
+            old_scale + if up { step } else { -step }
+        } else if up {
+            old_scale * (1.0 + step)
+        } else {
+            old_scale / (1.0 + step)
+        };
+        let new_scale = new_scale.clamp(0.05, 20.0);
+        if let Some(pointer) = ctx.input(|i| i.pointer.hover_pos()) {
+            let offset = pointer - self.viewport_rect.center();
+            self.pan = offset - (offset - self.pan) * (new_scale / old_scale.max(0.0001));
+        }
+        self.zoom = new_scale;
+        self.fit_mode = FitMode::Actual;
     }
 
     /// 处理鼠标：右键平移、双击全屏、裁剪框选
@@ -781,6 +1125,7 @@ impl App {
         if self.view != View::Gallery
             || self.panel != Panel::None
             || self.resize_open
+            || self.confirm_delete.is_some()
             || !ctx.input(|i| {
                 i.pointer
                     .hover_pos()
@@ -805,9 +1150,11 @@ impl App {
                 self.fit_mode = FitMode::Actual;
             }
         }
-        // 双击切换全屏
-        if ctx.input(|i| i.pointer.button_double_clicked(PointerButton::Primary)) {
-            self.fullscreen = !self.fullscreen;
+        // 双击图片进入全屏；退出统一使用 Esc。
+        if self.edit_mode == EditMode::None
+            && ctx.input(|i| i.pointer.button_double_clicked(PointerButton::Primary))
+        {
+            self.fullscreen = true;
         }
         // 裁剪框选
         if self.edit_mode == EditMode::Crop {
@@ -873,6 +1220,8 @@ impl App {
         }
     }
 
+    // ───────────────────────────── 渲染 ─────────────────────────────
+
     /// 渲染图片
     fn render_image(&self, ui: &mut Ui) {
         if let Some(loaded) = &self.loaded {
@@ -884,9 +1233,23 @@ impl App {
             // 在中央面板中居中显示
             let center = viewport.center() + self.pan;
             let img_rect = Rect::from_center_size(center, scaled_size);
+            let painter = ui.painter();
+
+            // 透明图片：在图片下方绘制棋盘格
+            if loaded.has_alpha && self.config.checkerboard {
+                let visible = img_rect.intersect(viewport);
+                if visible.is_positive() {
+                    paint_checkerboard(
+                        painter,
+                        visible,
+                        img_rect.min,
+                        self.pal.checker_dark,
+                        self.pal.checker_light,
+                    );
+                }
+            }
 
             // 绘制图片
-            let painter = ui.painter();
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             painter.image(loaded.texture.id(), img_rect, uv, Color32::WHITE);
 
@@ -894,127 +1257,217 @@ impl App {
             if self.edit_mode == EditMode::Crop {
                 if let (Some(start), Some(end)) = (self.crop_start, self.crop_current) {
                     let crop_rect = Rect::from_two_pos(start, end);
-                    painter.rect_stroke(crop_rect, 0.0, Stroke::new(2.0_f32, Color32::YELLOW));
+                    painter.rect_stroke(
+                        crop_rect,
+                        0.0,
+                        Stroke::new(2.0_f32, Color32::from_rgb(255, 220, 0)),
+                    );
                 }
             }
         }
     }
 
+    /// 当前单图的信息行（文件名 | 尺寸 | 序号 | 缩放%）
+    fn image_info_line(&self) -> Option<String> {
+        let loaded = self.loaded.as_ref()?;
+        let file_name = loaded
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("?");
+        let scale = self
+            .compute_scale(
+                self.viewport_rect.size(),
+                vec2(loaded.width as f32, loaded.height as f32),
+            )
+            .x;
+        let pct = scale * loaded.width as f32 / loaded.orig_width.max(1) as f32 * 100.0;
+        let preview = if loaded.width < loaded.orig_width {
+            self.lang.tr(K::StatusPreviewSuffix)
+        } else {
+            ""
+        };
+        Some(format!(
+            "{} | {}×{} | {}/{} | {:.0}%{}",
+            file_name,
+            loaded.orig_width,
+            loaded.orig_height,
+            self.gallery.index + 1,
+            self.gallery.len(),
+            pct,
+            preview
+        ))
+    }
+
     /// 渲染底部状态栏
     fn render_status_bar(&self, ui: &mut Ui) {
-        let mut text = String::new();
-        if let Some(msg) = &self.status_message {
-            text = msg.clone();
+        let n = self.gallery.len().to_string();
+        let dir = self.gallery.dir.display().to_string();
+        let wall_text = self
+            .lang
+            .tr_args(K::StatusWallShort, &[("dir", &dir), ("n", &n)]);
+        let text = if let Some(msg) = &self.status_message {
+            msg.clone()
         } else if self.view == View::Wall {
-            text = format!(
-                "{} | 共 {} 张图片 | 点击缩略图查看 · Enter 切换单图/图片墙 · [ 显示/隐藏目录树",
-                self.gallery.dir.display(),
-                self.gallery.len()
-            );
-        } else if let Some(loaded) = &self.loaded {
-            let file_name = loaded
-                .path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("?");
-            text = format!(
-                "{} | {}x{} | {}/{} | {:.0}%{}",
-                file_name,
-                loaded.orig_width,
-                loaded.orig_height,
-                self.gallery.index + 1,
-                self.gallery.len(),
-                self.compute_scale(
-                    self.viewport_rect.size(),
-                    vec2(loaded.width as f32, loaded.height as f32)
-                )
-                .x * loaded.width as f32
-                    / loaded.orig_width.max(1) as f32
-                    * 100.0,
-                if loaded.width < loaded.orig_width {
-                    "（预览纹理）"
-                } else {
-                    ""
-                }
-            );
-        }
+            wall_text
+        } else if self.loading && self.loaded.is_none() {
+            self.lang.tr(K::Loading).to_string()
+        } else {
+            self.image_info_line().unwrap_or_default()
+        };
 
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            ui.label(RichText::new(text).color(Color32::GRAY).size(12.0));
+            ui.add(
+                Label::new(
+                    RichText::new(text)
+                        .color(self.pal.muted)
+                        .size(12.0),
+                )
+                .truncate(),
+            );
         });
     }
 
-    /// 渲染缩略图面板
-    fn render_panel(&mut self, ui: &mut Ui, cc: &Context) {
-        // 渲染缩略图（水平滚动）：只请求/解码可视区内的缩略图，避免整目录一次性解码
-        let thumb_size = self.config.panel_height - 8.0;
+    /// 全屏信息条文本
+    fn fullscreen_info_text(&self) -> Option<String> {
+        if self.view == View::Wall {
+            let dir = self.gallery.dir.display().to_string();
+            let n = self.gallery.len().to_string();
+            return Some(
+                self.lang
+                    .tr_args(K::StatusWallShort, &[("dir", &dir), ("n", &n)]),
+            );
+        }
+        if self.loading && self.loaded.is_none() {
+            return Some(self.lang.tr(K::Loading).to_string());
+        }
+        self.image_info_line()
+    }
+
+    /// 渲染缩略图面板（`vertical` 为左右两侧时纵向排列）
+    fn render_panel(&mut self, ui: &mut Ui, cc: &Context, vertical: bool) {
+        let thumb_size = (self.config.panel_height - 8.0).clamp(40.0, 312.0);
+        let len = self.gallery.len();
         let current_index = self.gallery.index;
+        let loading = self.view == View::Gallery && self.loading;
+        let crop = self.config.crop_thumbnails;
+        let pal = self.pal;
         let mut goto_index: Option<usize> = None;
-        let mut visible_rect = None;
-        ScrollArea::horizontal().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for i in 0..self.gallery.len() {
-                    let Some(file) = self.gallery.at(i) else {
+
+        {
+            let gallery = &self.gallery;
+            let thumbs = &mut self.thumbs;
+            let mut draw = |ui: &mut Ui| {
+                for i in 0..len {
+                    let Some(file) = gallery.at(i) else {
                         continue;
                     };
                     let thumb_rect =
                         Rect::from_min_size(ui.next_widget_position(), Vec2::splat(thumb_size));
                     let clip = ui.clip_rect();
-                    if visible_rect.is_none() {
-                        visible_rect = Some(clip);
-                    }
-                    if i == current_index && self.loading {
+                    if i == current_index && loading {
                         ui.scroll_to_rect(thumb_rect, Some(Align::Center));
                     }
                     if clip.intersects(thumb_rect) {
-                        self.thumbs.request(file);
-                        if let Some(tex) = self.thumbs.get_mut(file) {
-                            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                            let size = tex.size_vec2();
-                            let scale =
-                                (thumb_rect.width() / size.x).min(thumb_rect.height() / size.y);
-                            let image_rect =
-                                Rect::from_center_size(thumb_rect.center(), size * scale);
-                            ui.painter().image(tex.id(), image_rect, uv, Color32::WHITE);
+                        thumbs.request(file);
+                        let bg =
+                            Rect::from_min_size(thumb_rect.min, Vec2::splat(thumb_size));
+                        let painter = ui.painter();
+                        painter.rect_filled(bg, 3.0, pal.card);
+                        if let Some(tex) = thumbs.get_mut(file) {
+                            let ts = tex.size_vec2();
+                            if ts.x > 0.0 && ts.y > 0.0 {
+                                let uv =
+                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                                if crop {
+                                    let s = (bg.width() / ts.x).max(bg.height() / ts.y);
+                                    let dst = Rect::from_center_size(bg.center(), ts * s);
+                                    ui.painter()
+                                        .with_clip_rect(bg.intersect(clip))
+                                        .image(tex.id(), dst, uv, Color32::WHITE);
+                                } else {
+                                    let inner = bg.shrink(3.0);
+                                    let s = (inner.width() / ts.x).min(inner.height() / ts.y);
+                                    let dst = Rect::from_center_size(inner.center(), ts * s);
+                                    ui.painter().image(tex.id(), dst, uv, Color32::WHITE);
+                                }
+                            }
                         } else {
-                            ui.painter()
-                                .rect_filled(thumb_rect, 0.0, Color32::from_gray(50));
+                            let painter = ui.painter();
+                            painter.text(
+                                bg.center(),
+                                Align2::CENTER_CENTER,
+                                "…",
+                                FontId::proportional(16.0),
+                                pal.muted,
+                            );
                         }
 
                         // 高亮当前图片
                         if i == current_index {
-                            ui.painter().rect_stroke(
-                                thumb_rect,
-                                0.0,
-                                Stroke::new(2.0_f32, Color32::YELLOW),
+                            let painter = ui.painter();
+                            painter.rect_stroke(
+                                bg,
+                                3.0,
+                                Stroke::new(2.0_f32, pal.accent),
+                            );
+                        } else if ui.rect_contains_pointer(bg) {
+                            let painter = ui.painter();
+                            painter.rect_stroke(
+                                bg,
+                                3.0,
+                                Stroke::new(1.0_f32, pal.muted),
                             );
                         }
 
                         // 点击跳转
                         let response =
-                            ui.interact(thumb_rect, Id::new(("thumb", i)), Sense::click());
+                            ui.interact(bg, Id::new(("thumb", i)), Sense::click());
                         if response.clicked() {
                             goto_index = Some(i);
                         }
                     }
-
-                    ui.allocate_ui(vec2(thumb_size + 4.0, thumb_size), |_ui| {});
+                    ui.allocate_space(vec2(thumb_size + 4.0, thumb_size + 4.0));
                 }
-            });
-        });
-        self.thumbs.poll(cc.clone());
+            };
+            if vertical {
+                ScrollArea::vertical()
+                    .id_salt("thumb_panel_scroll_v")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        draw(ui);
+                    });
+            } else {
+                ScrollArea::horizontal()
+                    .id_salt("thumb_panel_scroll_h")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            draw(ui);
+                        });
+                    });
+            }
+        }
+        let opts = self.thumb_texture_options();
+        self.thumbs.poll(cc.clone(), opts);
         if let Some(i) = goto_index {
             self.gallery.goto(i);
-            self.load_current(cc);
+            if self.view == View::Gallery {
+                self.load_current(cc);
+            } else {
+                self.wall_scroll_pending = true;
+            }
         }
     }
 
     /// 渲染图片墙（默认视图）：响应式缩略图网格，滚动浏览，点击进入单图视图
     fn render_wall(&mut self, ui: &mut Ui, cc: &Context) {
+        let lang = self.lang;
+        let pal = self.pal;
         if self.gallery.files.is_empty() {
             ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("此目录没有图片").color(Color32::GRAY));
+                ui.label(RichText::new(lang.tr(K::NoImages)).color(pal.muted));
             });
             return;
         }
@@ -1026,30 +1479,45 @@ impl App {
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| self.gallery.dir.to_string_lossy().to_string());
+        let n = self.gallery.len();
+        let n_text = n.to_string();
+        let toggle_key = shortcuts::action_binding(&self.config, Action::ToggleView).display();
+        let sidebar_key = shortcuts::action_binding(&self.config, Action::Sidebar).display();
+        let hint = lang.tr_args(
+            K::WallHint,
+            &[
+                ("n", &n_text),
+                ("toggle", &toggle_key),
+                ("sidebar", &sidebar_key),
+            ],
+        );
         ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            ui.label(RichText::new(format!("📁 {dir_name}")).strong().size(16.0));
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.label(
-                RichText::new(format!(
-                    "{} 张图片 · 点击缩略图查看 · Enter 单图/图片墙切换 · Ctrl+滚轮调整大小",
-                    self.gallery.len()
-                ))
-                .small()
-                .color(Color32::GRAY),
+                RichText::new(format!("📁 {dir_name}"))
+                    .strong()
+                    .size(16.0)
+                    .color(pal.text),
+            );
+            ui.add_space(8.0);
+            ui.add(
+                Label::new(RichText::new(hint).small().color(pal.muted)).truncate(),
             );
         });
         ui.separator();
 
-        let cell = self.wall_cell.clamp(90.0, 320.0);
+        let cell = self.config.wall_cell.clamp(90.0, 320.0);
         let label_h = 20.0;
         let gap = 12.0;
+        let crop = self.config.crop_thumbnails;
         let avail_w = ui.available_width().max(cell + gap);
         let cols = (((avail_w + gap) / (cell + gap)).floor() as usize).max(1);
-        let rows = (self.gallery.files.len() + cols - 1) / cols;
+        let rows = (n + cols - 1) / cols;
         let total_h = rows as f32 * (cell + label_h + gap) + gap;
         let current = self.gallery.index;
+        let scroll_pending = self.wall_scroll_pending;
         let mut clicked: Option<usize> = None;
+        let mut double_clicked = false;
 
         ScrollArea::vertical()
             .id_salt(("wall", self.gallery.dir.clone()))
@@ -1074,6 +1542,10 @@ impl App {
                         y0 + row as f32 * (cell + label_h + gap),
                     );
                     let card_rect = Rect::from_min_size(card_min, vec2(cell, cell + label_h));
+                    if i == current && scroll_pending {
+                        // 先滚动再跳过不可见项：目标图片可能正好在视口之外
+                        ui.scroll_to_rect(card_rect, Some(Align::Center));
+                    }
                     if !clip.intersects(card_rect) {
                         continue;
                     }
@@ -1083,20 +1555,24 @@ impl App {
 
                     let painter = ui.painter();
                     let img_box = Rect::from_min_size(card_min, Vec2::splat(cell));
-                    painter.rect_filled(img_box, 6.0, Color32::from_gray(30));
+                    painter.rect_filled(img_box, 6.0, pal.card);
 
                     if let Some(tex) = self.thumbs.get_mut(file) {
                         let ts = tex.size_vec2();
-                        let inner = img_box.shrink(4.0);
                         if ts.x > 0.0 && ts.y > 0.0 {
-                            let s = (inner.width() / ts.x).min(inner.height() / ts.y);
-                            let img_rect = Rect::from_center_size(inner.center(), ts * s);
-                            painter.image(
-                                tex.id(),
-                                img_rect,
-                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
+                            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                            if crop {
+                                let s = (img_box.width() / ts.x).max(img_box.height() / ts.y);
+                                let dst = Rect::from_center_size(img_box.center(), ts * s);
+                                painter
+                                    .with_clip_rect(img_box.intersect(clip))
+                                    .image(tex.id(), dst, uv, Color32::WHITE);
+                            } else {
+                                let inner = img_box.shrink(4.0);
+                                let s = (inner.width() / ts.x).min(inner.height() / ts.y);
+                                let dst = Rect::from_center_size(inner.center(), ts * s);
+                                painter.image(tex.id(), dst, uv, Color32::WHITE);
+                            }
                         }
                     } else {
                         painter.text(
@@ -1104,7 +1580,7 @@ impl App {
                             Align2::CENTER_CENTER,
                             "…",
                             FontId::proportional(16.0),
-                            Color32::from_gray(90),
+                            pal.muted,
                         );
                     }
 
@@ -1113,13 +1589,13 @@ impl App {
                         painter.rect_stroke(
                             img_box,
                             6.0,
-                            Stroke::new(2.0_f32, Color32::from_rgb(255, 165, 0)),
+                            Stroke::new(2.0_f32, pal.accent),
                         );
                     } else if resp.hovered() {
                         painter.rect_stroke(
                             img_box,
                             6.0,
-                            Stroke::new(1.5_f32, Color32::from_gray(120)),
+                            Stroke::new(1.5_f32, pal.muted),
                         );
                     }
 
@@ -1136,30 +1612,42 @@ impl App {
                         shown,
                         FontId::proportional(12.0),
                         if i == current || resp.hovered() {
-                            Color32::WHITE
+                            pal.text
                         } else {
-                            Color32::from_gray(170)
+                            pal.muted
                         },
                     );
 
-                    if resp.clicked() {
+                    if resp.double_clicked() {
+                        clicked = Some(i);
+                        double_clicked = true;
+                    } else if resp.clicked() {
                         clicked = Some(i);
                     }
                 }
             });
+        if scroll_pending {
+            self.wall_scroll_pending = false;
+        }
 
         if let Some(i) = clicked {
             self.gallery.goto(i);
-            self.open_single(cc);
+            if double_clicked {
+                self.open_single(cc);
+                self.fullscreen = true;
+            }
+            cc.request_repaint();
         }
     }
 
     /// 渲染面板窗口（EXIF、帮助、设置、快速复制/移动）
     fn render_panels(&mut self, ctx: &Context) {
+        let lang = self.lang;
+        let pal = self.pal;
         match self.panel {
             Panel::Exif => {
-                let mut open = self.panel == Panel::Exif;
-                Window::new("EXIF 信息")
+                let mut open = true;
+                Window::new(lang.tr(K::ExifTitle))
                     .open(&mut open)
                     .resizable(true)
                     .default_size(vec2(420.0, 500.0))
@@ -1168,19 +1656,21 @@ impl App {
                             if let Some(exif) = &loaded.exif {
                                 ScrollArea::vertical().show(ui, |ui| {
                                     for (key, value) in &exif.entries {
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
                                             ui.label(
                                                 RichText::new(format!("{key}:"))
                                                     .strong()
-                                                    .color(Color32::LIGHT_BLUE),
+                                                    .color(pal.accent),
                                             );
                                             ui.label(value);
                                         });
                                     }
                                 });
                             } else {
-                                ui.label("此图片没有 EXIF 信息");
+                                ui.label(lang.tr(K::ExifNone));
                             }
+                        } else {
+                            ui.label(lang.tr(K::ExifNone));
                         }
                     });
                 if !open {
@@ -1188,145 +1678,162 @@ impl App {
                 }
             }
             Panel::Help => {
-                let mut open = self.panel == Panel::Help;
-                Window::new("帮助 - 快捷键")
+                let mut open = true;
+                let b = |a: Action| shortcuts::action_binding(&self.config, a).display();
+                Window::new(lang.tr(K::HelpTitle))
                     .open(&mut open)
                     .resizable(true)
-                    .default_size(vec2(520.0, 620.0))
+                    .default_size(vec2(540.0, 640.0))
                     .show(ctx, |ui| {
-                        ui.heading("导航");
-                        ui.label("← / → ：上一张 / 下一张（也可用滚轮）");
-                        ui.label("Home / End ：第一张 / 最后一张");
-                        ui.separator();
-                        ui.heading("显示");
-                        ui.label("Space ：循环切换适配模式");
-                        ui.label("1 / 2 / 3 ：窗口 / 宽度 / 实际大小");
-                        ui.label("Ctrl+滚轮 ：缩放");
-                        ui.label("右键拖动 ：平移");
-                        ui.label("F / F11 / 双击 ：全屏");
-                        ui.label("Tab ：缩略图面板");
-                        ui.separator();
-                        ui.heading("播放");
-                        ui.label("0 ：幻灯片模式");
-                        ui.label("Ctrl+0 ：随机播放");
-                        ui.separator();
-                        ui.heading("编辑");
-                        ui.label("Ctrl+L / Ctrl+R ：向左 / 向右旋转");
-                        ui.label("X ：裁剪（框选后松开）");
-                        ui.label("R ：缩放到指定尺寸");
-                        ui.label("Ctrl+S / Ctrl+Shift+S ：保存 / 另存为");
-                        ui.separator();
-                        ui.heading("视图");
-                        ui.label("默认显示图片墙（缩略图网格）");
-                        ui.label("Enter ：图片墙 ↔ 单图视图");
-                        ui.label("Esc ：从单图返回图片墙");
-                        ui.label("Ctrl+滚轮（图片墙）：调整缩略图大小");
-                        ui.label("[ ：显示/隐藏左侧目录树");
-                        ui.label("点击缩略图：打开单图");
-                        ui.separator();
-                        ui.heading("文件");
-                        ui.label("C ：快速复制面板（1-9 选择目标）");
-                        ui.label("M ：快速移动面板（1-9 选择目标）");
-                        ui.label("Delete ：移到回收站");
-                        ui.label("Shift+Delete ：永久删除");
-                        ui.label("Ctrl+O ：打开文件");
-                        ui.label("Ctrl+D ：打开所在目录");
-                        ui.label("Backspace ：返回上级目录");
-                        ui.separator();
-                        ui.heading("其他");
-                        ui.label("I ：EXIF 信息");
-                        ui.label("H ：帮助");
-                        ui.label("P ：设置");
-                        ui.label("Esc ：关闭面板 / 退出裁剪 / 退出全屏");
+                        ScrollArea::vertical().show(ui, |ui| {
+                            ui.heading(lang.tr(K::HelpNavigation));
+                            ui.label(lang.tr_args(
+                                K::HelpNavImages,
+                                &[("prev", &b(Action::Prev)), ("next", &b(Action::Next))],
+                            ));
+                            ui.label(lang.tr_args(
+                                K::HelpNavFirstLast,
+                                &[("first", &b(Action::First)), ("last", &b(Action::Last))],
+                            ));
+                            ui.separator();
+                            ui.heading(lang.tr(K::HelpDisplay));
+                            ui.label(lang.tr_args(
+                                K::HelpDisplayFitCycle,
+                                &[("key", &b(Action::FitCycle))],
+                            ));
+                            ui.label(lang.tr(K::HelpDisplayFitKeys));
+                            ui.label(lang.tr(K::HelpDisplayZoom));
+                            ui.label(lang.tr(K::HelpDisplayPan));
+                            ui.label(lang.tr_args(
+                                K::HelpDisplayFullscreen,
+                                &[("key", &b(Action::Fullscreen))],
+                            ));
+                            ui.label(lang.tr(K::HelpDisplayPanel));
+                            ui.separator();
+                            ui.heading(lang.tr(K::HelpPlayback));
+                            ui.label(lang.tr_args(
+                                K::HelpPlaybackSlideshow,
+                                &[("key", &b(Action::Slideshow))],
+                            ));
+                            ui.label(lang.tr_args(
+                                K::HelpPlaybackShuffle,
+                                &[("key", &b(Action::Shuffle))],
+                            ));
+                            ui.separator();
+                            ui.heading(lang.tr(K::HelpEditing));
+                            ui.label(lang.tr(K::HelpEditingRotate));
+                            ui.label(lang.tr(K::HelpEditingCrop));
+                            ui.label(lang.tr(K::HelpEditingResize));
+                            ui.label(lang.tr(K::HelpEditingSave));
+                            ui.separator();
+                            ui.heading(lang.tr(K::HelpViews));
+                            ui.label(lang.tr(K::HelpViewsDefault));
+                            ui.label(lang.tr_args(
+                                K::HelpViewsToggle,
+                                &[("key", &b(Action::ToggleView))],
+                            ));
+                            ui.label(lang.tr(K::HelpViewsEsc));
+                            ui.label(lang.tr(K::HelpViewsWallZoom));
+                            ui.label(lang.tr_args(
+                                K::HelpViewsSidebar,
+                                &[("key", &b(Action::Sidebar))],
+                            ));
+                            ui.label(lang.tr(K::HelpViewsClick));
+                            ui.separator();
+                            ui.heading(lang.tr(K::HelpFiles));
+                            ui.label(lang.tr_args(
+                                K::HelpFilesCopy,
+                                &[("key", &b(Action::QuickCopy))],
+                            ));
+                            ui.label(lang.tr_args(
+                                K::HelpFilesMove,
+                                &[("key", &b(Action::QuickMove))],
+                            ));
+                            ui.label(lang.tr(K::HelpFilesDelete));
+                            ui.label(lang.tr(K::HelpFilesOpen));
+                            ui.label(lang.tr(K::HelpFilesOpenDir));
+                            ui.label(lang.tr(K::HelpFilesUp));
+                            ui.separator();
+                            ui.heading(lang.tr(K::HelpOther));
+                            ui.label(lang.tr_args(
+                                K::HelpOtherExif,
+                                &[("key", &b(Action::Exif))],
+                            ));
+                            ui.label(lang.tr_args(
+                                K::HelpOtherHelp,
+                                &[("key", &b(Action::Help))],
+                            ));
+                            ui.label(lang.tr_args(
+                                K::HelpOtherPrefs,
+                                &[("key", &b(Action::Preferences))],
+                            ));
+                            ui.label(lang.tr(K::HelpOtherEsc));
+                        });
                     });
                 if !open {
                     self.panel = Panel::None;
                 }
             }
-            Panel::Settings => {
-                let mut open = self.panel == Panel::Settings;
-                Window::new("设置")
-                    .open(&mut open)
-                    .resizable(true)
-                    .default_size(vec2(480.0, 420.0))
-                    .show(ctx, |ui| {
-                        ui.heading("常规");
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.label("幻灯片间隔（秒）：");
-                            ui.add(
-                                DragValue::new(&mut self.config.slideshow_secs)
-                                    .range(0.5..=60.0)
-                                    .speed(0.5),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("缩略图面板高度：");
-                            ui.add(
-                                DragValue::new(&mut self.config.panel_height)
-                                    .range(60.0..=300.0)
-                                    .speed(5.0),
-                            );
-                        });
-                        if ui
-                            .checkbox(&mut self.config.show_panel, "显示缩略图面板")
-                            .changed()
-                        {
-                            self.show_panel = self.config.show_panel;
-                            self.config.save();
-                        }
-                        ui.separator();
-                        ui.heading("快速复制/移动目标目录");
-                        ui.label("支持 ~ 表示用户主目录");
-                        let mut changed = false;
-                        for i in 0..9 {
-                            ui.horizontal(|ui| {
-                                ui.label(format!("{}:", i + 1));
-                                let mut dest = self.config.destinations[i].clone();
-                                if ui.text_edit_singleline(&mut dest).changed() {
-                                    self.config.destinations[i] = dest.clone();
-                                    changed = true;
-                                }
-                            });
-                        }
-                        if changed || ui.button("保存配置").clicked() {
-                            self.config.save();
-                            self.set_status("配置已保存".to_string());
-                        }
-                    });
-                if !open {
+            Panel::Settings => match settings::show(
+                ctx,
+                &mut self.settings_ui,
+                self.lang,
+                &self.pal,
+            ) {
+                SettingsResult::Apply => self.apply_settings(ctx, false),
+                SettingsResult::Ok => self.apply_settings(ctx, true),
+                SettingsResult::Cancel => {
+                    self.settings_ui.cancel();
                     self.panel = Panel::None;
                 }
-            }
+                SettingsResult::None => {}
+            },
             Panel::QuickCopy | Panel::QuickMove => {
                 let is_copy = self.panel == Panel::QuickCopy;
-                let title = if is_copy {
-                    "快速复制（点击或按 1-9）"
+                let title = lang.tr(if is_copy {
+                    K::QuickCopyTitle
                 } else {
-                    "快速移动（点击或按 1-9）"
-                };
+                    K::QuickMoveTitle
+                });
                 let mut open = true;
+                let mut chosen: Option<usize> = None;
                 Window::new(title)
                     .open(&mut open)
                     .resizable(false)
-                    .default_size(vec2(420.0, 320.0))
+                    .default_size(vec2(440.0, 360.0))
                     .show(ctx, |ui| {
                         for i in 0..9 {
                             match self.config.resolve_dest(i) {
                                 Some(dest) => {
                                     let label = format!("{}. {}", i + 1, dest.display());
-                                    if ui.button(label).clicked() {
-                                        self.pending_quick = Some((is_copy, i));
+                                    let btn = Button::new(label)
+                                        .min_size(vec2(ui.available_width().max(200.0), 26.0));
+                                    if ui.add(btn).clicked() {
+                                        chosen = Some(i);
                                     }
                                 }
                                 None => {
-                                    ui.label(format!("{}. （未配置）", i + 1));
+                                    let idx = (i + 1).to_string();
+                                    ui.label(
+                                        RichText::new(lang.tr_args(
+                                            K::QuickUnconfigured,
+                                            &[("i", &idx)],
+                                        ))
+                                        .color(pal.muted),
+                                    );
                                 }
                             }
                         }
                         ui.separator();
-                        ui.label("在设置（P）中配置目标目录");
+                        ui.label(
+                            RichText::new(lang.tr(K::QuickHint))
+                                .small()
+                                .color(pal.muted),
+                        );
                     });
+                if let Some(i) = chosen {
+                    self.pending_quick = Some((is_copy, i));
+                }
                 if !open {
                     self.panel = Panel::None;
                 }
@@ -1334,13 +1841,52 @@ impl App {
             Panel::None => {}
         }
     }
-}
 
-fn toggle_panel(current: Panel, target: Panel) -> Panel {
-    if current == target {
-        Panel::None
-    } else {
-        target
+    /// 应用首选项草稿：保存配置、更新语言/主题/排序/缓存，需要时重新解码当前图片
+    fn apply_settings(&mut self, ctx: &Context, close: bool) {
+        let old_params = self.load_params();
+        let old_sort = self.gallery.sort_mode;
+        let old_texture_options = self.thumb_texture_options();
+
+        let mut new_config = self.settings_ui.draft.clone();
+        new_config.sanitize();
+        shortcuts::sanitize_config(&mut new_config);
+        self.config = new_config;
+        self.config.save();
+        self.set_status(K::StatusSettingsSaved);
+
+        self.lang = Lang::from_config(&self.config.language);
+        self.pal = Palette::from_config(&self.config);
+        theme::apply(ctx, &self.config);
+
+        self.settings_ui.draft = self.config.clone();
+        self.settings_ui.capture = None;
+        self.settings_ui.error = None;
+
+        self.show_panel = self.config.show_panel;
+        self.thumbs.set_capacity(self.config.thumb_cache_size);
+        if self.thumb_texture_options() != old_texture_options {
+            // 采样选项属于纹理创建参数，清掉旧缩略图让它们按新选项重建
+            self.thumbs.clear();
+        }
+        if old_sort != self.config.sort_mode {
+            self.gallery.set_sort_mode(self.config.sort_mode);
+        }
+
+        let new_params = self.load_params();
+        if new_params != old_params {
+            self.loaded = None;
+            if self.view == View::Gallery && !self.gallery.files.is_empty() {
+                self.load_current(ctx);
+            }
+        }
+
+        if close {
+            self.settings_ui.open = false;
+            self.settings_ui.capture = None;
+            self.panel = Panel::None;
+        }
+        ctx.request_repaint();
     }
 }
 
@@ -1369,7 +1915,8 @@ impl eframe::App for App {
         }
 
         // 每帧轮询缩略图生成结果（图片墙/面板共用）
-        self.thumbs.poll(ctx.clone());
+        let opts = self.thumb_texture_options();
+        self.thumbs.poll(ctx.clone(), opts);
 
         // 幻灯片模式
         let dt = ctx.input(|i| i.stable_dt);
@@ -1378,11 +1925,12 @@ impl eframe::App for App {
             && !self.loading
             && self.panel == Panel::None
             && !self.resize_open
+            && self.confirm_delete.is_none()
         {
             self.slideshow_timer += dt;
             if self.slideshow_timer >= self.config.slideshow_secs {
                 self.slideshow_timer = 0.0;
-                self.pending_nav = Some(1);
+                self.navigate(1, ctx, true);
             }
         }
 
@@ -1394,109 +1942,294 @@ impl eframe::App for App {
             }
         }
 
+        let pal = self.pal;
+
         // 左侧目录树面板
-        if self.show_sidebar {
+        if self.show_sidebar && !self.fullscreen {
+            let mut open_dir: Option<PathBuf> = None;
             SidePanel::left("dir_tree")
                 .resizable(true)
                 .default_width(240.0)
-                .frame(Frame::none().fill(Color32::from_gray(35)))
+                .frame(Frame::none().fill(pal.sidebar))
                 .show(ctx, |ui| {
                     let current = self.gallery.dir.clone();
-                    if let Some(dir) = crate::sidebar::render(ui, &mut self.sidebar_state, &current)
-                    {
-                        self.open_directory(dir, ctx);
-                    }
+                    open_dir = crate::sidebar::render(
+                        ui,
+                        &mut self.sidebar_state,
+                        &current,
+                        self.lang,
+                        &pal,
+                    );
                 });
+            if let Some(dir) = open_dir {
+                self.open_directory(dir);
+            }
         }
 
-        // 底部面板必须先于中央面板布局，否则中央图片会被状态栏/缩略图覆盖。
-        TopBottomPanel::bottom("status_bar")
-            .exact_height(24.0)
-            .frame(Frame::none().fill(Color32::from_gray(30)))
-            .show(ctx, |ui| {
-                self.render_status_bar(ui);
-            });
+        // 底部/顶部/侧边面板必须先于中央面板布局，否则中央图片会被状态栏/缩略图覆盖。
+        if !self.fullscreen {
+            if self.config.show_status_bar {
+                TopBottomPanel::bottom("status_bar")
+                    .exact_height(24.0)
+                    .frame(Frame::none().fill(pal.panel))
+                    .show(ctx, |ui| {
+                        self.render_status_bar(ui);
+                    });
+            }
 
-        if self.show_panel {
-            TopBottomPanel::bottom("thumb_panel")
-                .exact_height(self.config.panel_height)
-                .frame(Frame::none().fill(Color32::from_gray(30)))
-                .show(ctx, |ui| {
-                    self.render_panel(ui, ctx);
-                });
+            if self.show_panel {
+                let panel_h = self.config.panel_height;
+                match self.config.panel_position {
+                    PanelPosition::Bottom => {
+                        TopBottomPanel::bottom("thumb_panel")
+                            .exact_height(panel_h)
+                            .frame(Frame::none().fill(pal.panel))
+                            .show(ctx, |ui| {
+                                self.render_panel(ui, ctx, false);
+                            });
+                    }
+                    PanelPosition::Top => {
+                        TopBottomPanel::top("thumb_panel")
+                            .exact_height(panel_h)
+                            .frame(Frame::none().fill(pal.panel))
+                            .show(ctx, |ui| {
+                                self.render_panel(ui, ctx, false);
+                            });
+                    }
+                    PanelPosition::Left => {
+                        SidePanel::left("thumb_panel")
+                            .resizable(false)
+                            .exact_width(panel_h)
+                            .frame(Frame::none().fill(pal.panel))
+                            .show(ctx, |ui| {
+                                self.render_panel(ui, ctx, true);
+                            });
+                    }
+                    PanelPosition::Right => {
+                        SidePanel::right("thumb_panel")
+                            .resizable(false)
+                            .exact_width(panel_h)
+                            .frame(Frame::none().fill(pal.panel))
+                            .show(ctx, |ui| {
+                                self.render_panel(ui, ctx, true);
+                            });
+                    }
+                }
+            }
         }
 
         // 渲染主视图
-        CentralPanel::default().show(ctx, |ui| {
-            self.viewport_rect = ui.max_rect();
-            match self.view {
-                View::Gallery => {
-                    if self.loading {
-                        ui.centered_and_justified(|ui| {
-                            ui.spinner();
-                            ui.label("加载中...");
-                        });
-                    } else if let Some(err) = &self.load_error {
-                        ui.centered_and_justified(|ui| {
-                            ui.colored_label(Color32::RED, format!("加载失败: {err}"));
-                        });
-                    } else if self.loaded.is_none() {
-                        ui.centered_and_justified(|ui| {
-                            ui.label("此目录没有图片");
-                        });
-                    } else {
-                        self.render_image(ui);
+        CentralPanel::default()
+            .frame(Frame::none().fill(pal.bg))
+            .show(ctx, |ui| {
+                self.viewport_rect = ui.max_rect();
+                match self.view {
+                    View::Gallery => {
+                        if self.loading {
+                            ui.centered_and_justified(|ui| {
+                                ui.spinner();
+                                ui.label(self.lang.tr(K::Loading));
+                            });
+                        } else if self.load_error {
+                            ui.centered_and_justified(|ui| {
+                                ui.colored_label(self.pal.error, self.lang.tr(K::LoadFailed));
+                            });
+                        } else if self.loaded.is_none() {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(self.lang.tr(K::NoImages));
+                            });
+                        } else {
+                            self.render_image(ui);
+                        }
+                    }
+                    View::Wall => {
+                        self.render_wall(ui, ctx);
                     }
                 }
-                View::Wall => {
-                    self.render_wall(ui, ctx);
-                }
-            }
-        });
+            });
 
         // 渲染面板窗口
         self.render_panels(ctx);
 
+        // 删除确认框（模态）
+        if let Some((permanent, path)) = self.confirm_delete.clone() {
+            let lang = self.lang;
+            let screen = ctx.screen_rect();
+            Area::new(Id::new("confirm_backdrop"))
+                .order(Order::Middle)
+                .fixed_pos(screen.min)
+                .interactable(true)
+                .show(ctx, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+                    ui.painter()
+                        .rect_filled(rect, 0.0, Color32::from_black_alpha(130));
+                });
+
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string());
+            let msg = if permanent {
+                lang.tr_args(K::ConfirmDeletePermanent, &[("name", &name)])
+            } else {
+                lang.tr_args(K::ConfirmTrash, &[("name", &name)])
+            };
+            let mut confirmed = false;
+            let mut cancelled = false;
+            Window::new(lang.tr(K::ConfirmDeleteTitle))
+                .order(Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .title_bar(true)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(vec2(440.0, 150.0))
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    ui.label(msg);
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let yes_label = if permanent {
+                            lang.tr(K::ConfirmDeleteYes)
+                        } else {
+                            lang.tr(K::ConfirmTrashYes)
+                        };
+                        let yes_btn = Button::new(
+                            RichText::new(yes_label)
+                                .strong()
+                                .color(pal.accent_text),
+                        )
+                        .fill(pal.accent)
+                        .min_size(vec2(120.0, 28.0));
+                        if ui.add(yes_btn).clicked() {
+                            confirmed = true;
+                        }
+                        let cancel_btn =
+                            Button::new(lang.tr(K::Cancel)).min_size(vec2(88.0, 28.0));
+                        if ui.add(cancel_btn).clicked() {
+                            cancelled = true;
+                        }
+                    });
+                });
+            if confirmed {
+                self.confirm_delete = None;
+                self.perform_delete(ctx, path, permanent);
+            } else if cancelled {
+                self.confirm_delete = None;
+            }
+        }
+
         // 缩放对话框
         if self.resize_open {
             let mut open = true;
-            Window::new("缩放到指定尺寸")
+            let mut submit = false;
+            let mut cancel = false;
+            let resize_lang = self.lang;
+            Window::new(resize_lang.tr(K::ResizeTitle))
                 .open(&mut open)
                 .resizable(false)
-                .default_size(vec2(320.0, 160.0))
+                .default_size(vec2(340.0, 170.0))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("宽度：");
+                        ui.label(resize_lang.tr(K::ResizeWidth));
                         ui.text_edit_singleline(&mut self.resize_width);
                     });
                     ui.horizontal(|ui| {
-                        ui.label("高度：");
+                        ui.label(resize_lang.tr(K::ResizeHeight));
                         ui.text_edit_singleline(&mut self.resize_height);
                     });
                     ui.add_space(8.0);
-                    if ui.button("确定").clicked() {
-                        if let (Ok(w), Ok(h)) = (
-                            self.resize_width.parse::<u32>(),
-                            self.resize_height.parse::<u32>(),
-                        ) {
-                            if w > 0 && h > 0 {
-                                self.pending_resize = Some((w, h));
-                            }
+                    ui.horizontal(|ui| {
+                        if ui.button(resize_lang.tr(K::Ok)).clicked() {
+                            submit = true;
                         }
-                        self.resize_open = false;
-                    }
-                    if ui.button("取消").clicked() {
-                        self.resize_open = false;
-                    }
+                        if ui.button(resize_lang.tr(K::Cancel)).clicked() {
+                            cancel = true;
+                        }
+                    });
                 });
-            if !open {
+            if submit {
+                if let (Ok(w), Ok(h)) = (
+                    self.resize_width.trim().parse::<u32>(),
+                    self.resize_height.trim().parse::<u32>(),
+                ) {
+                    if w > 0 && h > 0 {
+                        self.pending_resize = Some((w, h));
+                    }
+                }
+                self.resize_open = false;
+            }
+            if cancel || !open {
                 self.resize_open = false;
             }
         }
 
+        // 全屏信息条
+        if self.fullscreen && self.config.fullscreen_info_bar {
+            if let Some(text) = self.fullscreen_info_text() {
+                let overlay = pal.overlay;
+                let overlay_text = pal.overlay_text;
+                Area::new(Id::new("fullscreen_info_bar"))
+                    .order(Order::Foreground)
+                    .anchor(Align2::CENTER_TOP, vec2(0.0, 12.0))
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        Frame::none()
+                            .fill(overlay)
+                            .rounding(Rounding::same(6.0))
+                            .inner_margin(Margin::symmetric(14.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(text)
+                                        .color(overlay_text)
+                                        .size(13.0),
+                                );
+                            });
+                    });
+            }
+        }
+
+        // 同步原生窗口标题（设置变更/图片切换时才发送）
+        let title = self.window_title();
+        if title != self.last_title {
+            self.last_title = title.clone();
+            ctx.send_viewport_cmd(ViewportCommand::Title(title));
+        }
+
+        // 同步原生窗口全屏状态（包括本帧缩略图双击产生的变化）。
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+
         // 请求重绘（幻灯片/状态栏动画/缩略图生成中需要）
         if self.slideshow || self.status_timer > 0.0 || self.loading || self.thumbs.has_inflight() {
             ctx.request_repaint();
+        }
+    }
+}
+
+/// 在图片区域下方绘制棋盘格（仅绘制可见部分）
+fn paint_checkerboard(
+    painter: &Painter,
+    visible: Rect,
+    origin: Pos2,
+    dark: Color32,
+    light: Color32,
+) {
+    const CELL: f32 = 16.0;
+    painter.rect_filled(visible, 0.0, dark);
+    let start_col = ((visible.min.x - origin.x) / CELL).floor() as i64;
+    let end_col = ((visible.max.x - origin.x) / CELL).ceil() as i64;
+    let start_row = ((visible.min.y - origin.y) / CELL).floor() as i64;
+    let end_row = ((visible.max.y - origin.y) / CELL).ceil() as i64;
+    for row in start_row..end_row {
+        for col in start_col..end_col {
+            if (row + col) & 1 == 0 {
+                continue;
+            }
+            let x = origin.x + col as f32 * CELL;
+            let y = origin.y + row as f32 * CELL;
+            let cell = Rect::from_min_size(pos2(x, y), Vec2::splat(CELL)).intersect(visible);
+            if cell.is_positive() {
+                painter.rect_filled(cell, 0.0, light);
+            }
         }
     }
 }
@@ -1534,7 +2267,7 @@ fn resolve_initial_path(path: Option<&str>) -> (PathBuf, Option<PathBuf>) {
 }
 
 /// 旋转图片文件
-fn rotate_image_file(path: &Path, degrees: i32) -> Result<(), String> {
+fn rotate_image_file(path: &Path, degrees: i32, jpeg_quality: u8) -> Result<(), String> {
     let reader = image::ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
@@ -1546,11 +2279,11 @@ fn rotate_image_file(path: &Path, degrees: i32) -> Result<(), String> {
         180 => img.rotate180(),
         _ => img,
     };
-    save_dynamic_image(&rotated, path)
+    save_dynamic_image(&rotated, path, jpeg_quality)
 }
 
 /// 裁剪图片文件（rect 为像素坐标）
-fn crop_image_file(path: &Path, crop_rect: Rect) -> Result<(), String> {
+fn crop_image_file(path: &Path, crop_rect: Rect, jpeg_quality: u8) -> Result<(), String> {
     let reader = image::ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
@@ -1562,33 +2295,62 @@ fn crop_image_file(path: &Path, crop_rect: Rect) -> Result<(), String> {
     let height = (crop_rect.max.y - crop_rect.min.y).max(1.0) as u32;
     let cropped = image::imageops::crop_imm(&img, x, y, width, height).to_image();
     let cropped_dyn = image::DynamicImage::ImageRgba8(cropped);
-    save_dynamic_image(&cropped_dyn, path)
+    save_dynamic_image(&cropped_dyn, path, jpeg_quality)
 }
 
-/// 缩放图片文件
-fn resize_image_file(path: &Path, width: u32, height: u32) -> Result<(), String> {
+/// 缩放图片文件（使用设置中的缩放滤波器）
+fn resize_image_file(
+    path: &Path,
+    width: u32,
+    height: u32,
+    filter: crate::config::ScaleFilter,
+    jpeg_quality: u8,
+) -> Result<(), String> {
     let reader = image::ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
     let img = reader.decode().map_err(|e| e.to_string())?;
-    let resized =
-        image::imageops::resize(&img, width, height, image::imageops::FilterType::Lanczos3);
+    let resized = image::imageops::resize(&img, width, height, crate::decode::image_filter(filter));
     let resized_dyn = image::DynamicImage::ImageRgba8(resized);
-    save_dynamic_image(&resized_dyn, path)
+    save_dynamic_image(&resized_dyn, path, jpeg_quality)
 }
 
 /// 保存图片文件（原地覆盖或另存为）
-fn save_image_file(src: &Path, dest: &Path) -> Result<(), String> {
+fn save_image_file(src: &Path, dest: &Path, jpeg_quality: u8) -> Result<(), String> {
     let reader = image::ImageReader::open(src)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
     let img = reader.decode().map_err(|e| e.to_string())?;
-    save_dynamic_image(&img, dest)
+    save_dynamic_image(&img, dest, jpeg_quality)
 }
 
-/// 保存 DynamicImage 到文件（根据扩展名选择格式）
-fn save_dynamic_image(img: &image::DynamicImage, path: &Path) -> Result<(), String> {
-    img.save(path).map_err(|e| e.to_string())
+fn is_jpeg_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "jpe" | "jfif"))
+        .unwrap_or(false)
+}
+
+/// 保存 DynamicImage 到文件（根据扩展名选择格式；JPEG 使用设置的质量）
+fn save_dynamic_image(
+    img: &image::DynamicImage,
+    path: &Path,
+    jpeg_quality: u8,
+) -> Result<(), String> {
+    if is_jpeg_path(path) {
+        let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        let rgb = img.to_rgb8();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut file,
+            jpeg_quality.clamp(1, 100),
+        );
+        encoder
+            .encode_image(&rgb)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    } else {
+        img.save(path).map_err(|e| e.to_string())
+    }
 }
