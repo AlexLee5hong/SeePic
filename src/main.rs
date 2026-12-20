@@ -37,7 +37,7 @@ fn main() {
         .with_min_inner_size([640.0, 420.0])
         .with_title(&title);
 
-    // 窗口与任务栏图标：优先使用嵌入的「镜头 p」标识；PNG 损坏时保持默认图标。
+    // 窗口与任务栏图标：优先使用嵌入的「瞳框」标识；PNG 损坏时保持默认图标。
     if let Ok(icon) = eframe::icon_data::from_png_bytes(APP_ICON_PNG) {
         viewport = viewport.with_icon(icon);
     }
