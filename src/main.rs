@@ -1,3 +1,6 @@
+// Windows 下使用 GUI 子系统，启动时不弹出控制台窗口。
+#![windows_subsystem = "windows"]
+
 mod app;
 mod config;
 mod decode;
