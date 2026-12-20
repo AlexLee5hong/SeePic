@@ -1223,19 +1223,29 @@ impl App {
     // ───────────────────────────── 渲染 ─────────────────────────────
 
     /// 渲染图片
+    /// 当前图片在视口中的显示矩形
+    fn image_rect(&self) -> Option<Rect> {
+        let loaded = self.loaded.as_ref()?;
+        let viewport = self.viewport_rect;
+        let img_size = Vec2::new(loaded.width as f32, loaded.height as f32);
+        let scale = self.compute_scale(viewport.size(), img_size);
+        let scaled_size = img_size * scale;
+        let center = viewport.center() + self.pan;
+        Some(Rect::from_center_size(center, scaled_size))
+    }
+
+    // ────────────────────────────────────────────── 渲染 ──────────────────────────────────────────────
+
+    /// 渲染图片
     fn render_image(&self, ui: &mut Ui) {
         if let Some(loaded) = &self.loaded {
+            let Some(img_rect) = self.image_rect() else {
+                return;
+            };
             let viewport = self.viewport_rect;
-            let img_size = Vec2::new(loaded.width as f32, loaded.height as f32);
-            let scale = self.compute_scale(viewport.size(), img_size);
-            let scaled_size = img_size * scale;
-
-            // 在中央面板中居中显示
-            let center = viewport.center() + self.pan;
-            let img_rect = Rect::from_center_size(center, scaled_size);
             let painter = ui.painter();
 
-            // 透明图片：在图片下方绘制棋盘格
+            // 透明图片时在图片下方绘制棋盘格
             if loaded.has_alpha && self.config.checkerboard {
                 let visible = img_rect.intersect(viewport);
                 if visible.is_positive() {
@@ -1267,7 +1277,6 @@ impl App {
         }
     }
 
-    /// 当前单图的信息行（文件名 | 尺寸 | 序号 | 缩放%）
     fn image_info_line(&self) -> Option<String> {
         let loaded = self.loaded.as_ref()?;
         let file_name = loaded
@@ -2163,14 +2172,16 @@ impl eframe::App for App {
             }
         }
 
-        // 全屏信息条
+        // 全屏信息条（显示在全屏左上角）
         if self.fullscreen && self.config.fullscreen_info_bar {
             if let Some(text) = self.fullscreen_info_text() {
                 let overlay = pal.overlay;
                 let overlay_text = pal.overlay_text;
+                // 信息条锚定全屏（视口）左上角，而非图片位置
+                let anchor_pos = self.viewport_rect.left_top() + vec2(12.0, 12.0);
                 Area::new(Id::new("fullscreen_info_bar"))
                     .order(Order::Foreground)
-                    .anchor(Align2::CENTER_TOP, vec2(0.0, 12.0))
+                    .fixed_pos(anchor_pos)
                     .interactable(false)
                     .show(ctx, |ui| {
                         Frame::none()
@@ -2178,10 +2189,14 @@ impl eframe::App for App {
                             .rounding(Rounding::same(6.0))
                             .inner_margin(Margin::symmetric(14.0, 6.0))
                             .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(text)
-                                        .color(overlay_text)
-                                        .size(13.0),
+                                // 信息条内容单行显示：不换行、不截断，按文本自然宽度撑开
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(text)
+                                            .color(overlay_text)
+                                            .size(13.0),
+                                    )
+                                    .extend(),
                                 );
                             });
                     });
