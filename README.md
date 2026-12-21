@@ -17,6 +17,7 @@ Current version: **0.4.0**.
 - **Smart thumbnails (qimgv-style)** — a background worker pool generates thumbnails in parallel with visible items first, scroll-direction aware ordering and delayed off-screen preloading; thumbnails are saved to a disk cache (PNG with source mtime/size validation) so reopening a folder loads them directly instead of regenerating, and the in-memory texture cache is LRU-bounded.
 - **Scaling & zoom quality** — nearest-neighbor / bilinear / bicubic / Lanczos3 resampling, smooth upscaling, mipmaps for smooth downscaling, and relative or absolute zoom steps.
 - **Thumbnail wall** — crop thumbnails to fill; adjustable wall thumbnail size (90–320 px); configurable thumbnail texture cache (32–1024 entries).
+- **Windows drag & drop** — drag image or subfolder cards from the thumbnail wall into Explorer or any other Windows app (copy, move, or link); drop files or folders from Explorer onto the window to open them.
 - **Appearance** — dark or light theme, custom accent color, 80–150% interface scale, and a checkerboard background behind transparent images.
 - **EXIF panel** (`I`) and original resolution in the status bar.
 - **Quick copy / move** (`C` / `M`) into any of nine configurable destination folders (with a folder picker in Preferences), selected with `1`–`9`.
@@ -72,6 +73,7 @@ The defaults below can be remapped in **Preferences → Controls** (next/previou
 | `Backspace` | Go to parent directory |
 | `[` | Show / hide the directory tree |
 | Click a thumbnail | Open that image |
+| Drag a thumbnail | Drag the file/folder out to Explorer or another app; drop files or folders onto the window to open |
 
 ### Display
 

@@ -183,6 +183,10 @@ pub struct App {
     sort_submenu: SortSubmenu,
     /// 排序按钮屏幕矩形（用于菜单定位与点击外部关闭）
     sort_button_rect: Rect,
+    /// 最近一次从图片墙拖出文件的结束时间（用于忽略拖回自身窗口产生的 dropped_files）
+    drag_out_ended: Option<std::time::Instant>,
+    /// 本帧图片墙请求拖出的路径（在帧末执行 OLE 拖拽，避免打断界面布局）
+    pending_drag_out: Option<PathBuf>,
 }
 
 impl App {
@@ -272,6 +276,8 @@ impl App {
             sort_menu_open: false,
             sort_submenu: SortSubmenu::None,
             sort_button_rect: Rect::NOTHING,
+            drag_out_ended: None,
+            pending_drag_out: None,
         };
         app.last_title = app.window_title();
         app
@@ -883,6 +889,34 @@ impl App {
         }
     }
 
+    /// 打开单个图片文件：以所在目录重建画廊、选中该文件并切到单图视图
+    fn open_path_as_single(&mut self, path: PathBuf, cc: &Context) {
+        let Some(parent) = path.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        self.gallery = Gallery::with_settings(parent, self.config.sort_settings());
+        if let Some(pos) = self.gallery.files.iter().position(|p| p == &path) {
+            self.gallery.index = pos;
+        }
+        self.view = View::Gallery;
+        self.slideshow = false;
+        self.slideshow_timer = 0.0;
+        self.loaded = None;
+        self.loading = false;
+        self.load_error = false;
+        self.edit_mode = EditMode::None;
+        self.crop_start = None;
+        self.crop_current = None;
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+        self.fit_mode = FitMode::Window;
+        self.sort_menu_open = false;
+        self.sort_submenu = SortSubmenu::None;
+        self.wall_scroll_pending = false;
+        self.reset_thumb_scroll();
+        self.load_current(cc);
+    }
+
     /// 打开文件对话框
     fn open_file_dialog(&mut self, cc: &Context) {
         let filter_name = self.lang.tr(K::FileFilterImages);
@@ -890,19 +924,79 @@ impl App {
             .add_filter(filter_name, crate::gallery::IMAGE_EXTS)
             .pick_file()
         {
-            if let Some(parent) = path.parent() {
-                self.gallery =
-                    Gallery::with_settings(parent.to_path_buf(), self.config.sort_settings());
-                if let Some(pos) = self.gallery.files.iter().position(|p| p == &path) {
-                    self.gallery.index = pos;
-                }
-                self.view = View::Gallery;
-                self.slideshow = false;
-                self.slideshow_timer = 0.0;
-                self.reset_thumb_scroll();
-                self.load_current(cc);
-            }
+            self.open_path_as_single(path, cc);
         }
+    }
+
+    /// 处理从资源管理器等拖入窗口的文件/目录（由 eframe 的 dropped_files 提供）
+    fn handle_dropped_files(&mut self, cc: &Context) {
+        // 从图片墙拖出的文件若被拖回本窗口，winit 会把它当成外部拖入；
+        // 短时间内忽略，避免误触发“打开图片”。
+        if self
+            .drag_out_ended
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(400))
+        {
+            cc.input_mut(|i| {
+                i.raw.dropped_files.clear();
+                i.raw.hovered_files.clear();
+            });
+            return;
+        }
+        let dropped: Vec<PathBuf> = cc.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if dropped.is_empty() {
+            return;
+        }
+        // 优先打开拖入的目录，其次图片；都不匹配时给出不支持提示
+        if let Some(dir) = dropped.iter().find(|p| p.is_dir()).cloned() {
+            if dir == self.gallery.dir && self.view == View::Wall {
+                self.gallery.rescan();
+            } else {
+                self.open_directory(dir);
+            }
+            cc.request_repaint();
+            return;
+        }
+        if let Some(image) = dropped
+            .iter()
+            .find(|p| crate::gallery::is_image_file(p))
+            .cloned()
+        {
+            if self.view == View::Gallery
+                && self.loaded.as_ref().is_some_and(|l| l.path == image)
+            {
+                return;
+            }
+            self.open_path_as_single(image, cc);
+            cc.request_repaint();
+            return;
+        }
+        let path = &dropped[0];
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        self.set_status_args(K::StatusDropUnsupported, &[("name", &name)]);
+    }
+
+    /// 完成一次从图片墙拖出：重置鼠标状态；若文件被目标应用移走则刷新当前目录
+    fn finish_drag_out(&mut self, ctx: &Context, outcome: crate::dragdrop::DragOutcome) {
+        self.drag_out_ended = Some(std::time::Instant::now());
+        // 拖拽期间鼠标松开事件可能被 OLE 模态循环吞掉，重置避免卡片保持“拖动中”
+        ctx.input_mut(|i| {
+            i.pointer = PointerState::default();
+        });
+        if outcome.moved {
+            self.gallery.rescan();
+            self.wall_scroll_pending = true;
+            self.thumbs.clear_failed();
+        }
+        ctx.request_repaint();
     }
 
     // ───────────────────────────── 输入事件 ─────────────────────────────
@@ -2145,6 +2239,7 @@ impl App {
         let mut double_clicked = false;
         let mut hovered_index: Option<usize> = None;
         let mut folder_clicked: Option<PathBuf> = None;
+        let mut drag_out: Option<PathBuf> = None;
         let mut visible_idx: Vec<usize> = Vec::new();
         let mut preload_idx: Vec<usize> = Vec::new();
         let now = cc.input(|i| i.time);
@@ -2222,10 +2317,17 @@ impl App {
                             let resp = ui.interact(
                                 card_rect,
                                 Id::new(("wall_item", *wall_index)),
-                                Sense::click(),
+                                Sense::click_and_drag(),
                             );
                             if !entry.is_dir && resp.hovered() {
                                 hovered_index = entry.image_index;
+                            }
+                            // 悬停显示可抓取光标；按住拖动即把文件拖到资源管理器等 Windows 应用
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                            }
+                            if resp.drag_started_by(PointerButton::Primary) {
+                                drag_out = Some(entry.path.clone());
                             }
 
                             let painter = ui.painter();
@@ -2330,6 +2432,10 @@ impl App {
         }
         let scroll_off = scroll_out.state.offset;
         self.track_wall_scroll(scroll_off, now);
+        // 卡片拖出在帧末统一执行（OLE 拖拽是阻塞式模态循环）
+        if let Some(path) = drag_out {
+            self.pending_drag_out = Some(path);
+        }
 
         // 点击子文件夹：直接进入该目录
         if let Some(dir) = folder_clicked {
@@ -2381,6 +2487,36 @@ impl App {
             hovered_index.and_then(|i| self.gallery.at(i).cloned())
         };
         self.update_hover_prefetch(hover_path, cc);
+    }
+
+    /// 从资源管理器拖入文件悬停在窗口上时，显示整窗“松开打开”提示
+    fn render_drop_overlay(&self, ctx: &Context) {
+        // 自身拖出刚结束时 winit 可能补发 hovered_files，短暂忽略
+        if self
+            .drag_out_ended
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(400))
+        {
+            return;
+        }
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if !hovering {
+            return;
+        }
+        let screen = ctx.screen_rect();
+        let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("drop_overlay")));
+        painter.rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+        painter.rect_stroke(
+            screen.shrink(8.0),
+            14.0,
+            Stroke::new(3.0_f32, self.pal.accent),
+        );
+        painter.text(
+            screen.center(),
+            Align2::CENTER_CENTER,
+            self.lang.tr(K::DropOpenHint),
+            FontId::proportional(24.0),
+            Color32::WHITE,
+        );
     }
 
     /// 渲染面板窗口（EXIF、帮助、设置、快速复制/移动）
@@ -2481,6 +2617,7 @@ impl App {
                                 &[("key", &b(Action::Sidebar))],
                             ));
                             ui.label(lang.tr(K::HelpViewsClick));
+                            ui.label(lang.tr(K::HelpViewsDrag));
                             ui.separator();
                             ui.heading(lang.tr(K::HelpFiles));
                             ui.label(lang.tr_args(
@@ -2643,6 +2780,9 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         // 缓存屏幕尺寸
         self.cached_screen_size = ctx.screen_rect().size();
+
+        // 处理从资源管理器拖入窗口的文件/目录
+        self.handle_dropped_files(ctx);
 
         // 处理输入事件
         self.handle_key_events(ctx);
@@ -2925,6 +3065,15 @@ impl eframe::App for App {
                             });
                     });
             }
+        }
+
+        // 从资源管理器拖入文件悬停时的整窗提示（画在最上层）
+        self.render_drop_overlay(ctx);
+
+        // 图片墙卡片拖出：在帧末执行 OLE 拖拽（阻塞到松开鼠标），随后重置鼠标状态
+        if let Some(path) = self.pending_drag_out.take() {
+            let outcome = crate::dragdrop::drag_paths(std::slice::from_ref(&path));
+            self.finish_drag_out(ctx, outcome);
         }
 
         // 同步原生窗口标题（设置变更/图片切换时才发送）

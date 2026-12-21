@@ -4,6 +4,7 @@
 mod app;
 mod config;
 mod decode;
+mod dragdrop;
 mod gallery;
 mod i18n;
 mod loader;
