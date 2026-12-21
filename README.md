@@ -16,7 +16,7 @@ Current version: **0.4.0**.
 - **Fast decoding** — JPEGs are decoded at reduced resolution with zune-jpeg's scaled IDCT, so a 6000×4000 photo is only decoded at the size you actually see.
 - **Smart thumbnails (qimgv-style)** — a background worker pool generates thumbnails in parallel with visible items first, scroll-direction aware ordering and delayed off-screen preloading; thumbnails are saved to a disk cache (PNG with source mtime/size validation) so reopening a folder loads them directly instead of regenerating, and the in-memory texture cache is LRU-bounded.
 - **Scaling & zoom quality** — nearest-neighbor / bilinear / bicubic / Lanczos3 resampling, smooth upscaling, mipmaps for smooth downscaling, and relative or absolute zoom steps.
-- **Thumbnail panel & wall** — panel can sit at the bottom, top, left, or right; crop thumbnails to fill; adjustable wall thumbnail size; configurable thumbnail texture cache (32–1024 entries).
+- **Thumbnail wall** — crop thumbnails to fill; adjustable wall thumbnail size (90–320 px); configurable thumbnail texture cache (32–1024 entries).
 - **Appearance** — dark or light theme, custom accent color, 80–150% interface scale, and a checkerboard background behind transparent images.
 - **EXIF panel** (`I`) and original resolution in the status bar.
 - **Quick copy / move** (`C` / `M`) into any of nine configurable destination folders (with a folder picker in Preferences), selected with `1`–`9`.
@@ -119,7 +119,7 @@ Editing keys are ignored on the thumbnail wall.
 
 | Tab | Settings |
 | --- | --- |
-| **General** | Interface language, behavior at folder ends, sorting mode, slideshow loop/interval, thumbnail panel visibility/position/height, crop thumbnails, wall cell size, window title info, fullscreen info bar, status bar, nine quick copy/move folders |
+| **General** | Interface language, behavior at folder ends, sorting mode, slideshow loop/interval, crop thumbnails, wall cell size, window title info, fullscreen info bar, status bar, nine quick copy/move folders |
 | **Appearance** | Dark/light theme, accent color, checkerboard for transparent images, interface scale (80–150%) |
 | **Scaling & zoom** | Scaling filter, smooth upscaling, mipmaps, zoom step, relative vs. absolute zoom |
 | **Controls** | Mouse wheel behavior, rebindable shortcut table with key capture, conflict messages, reset shortcuts |
@@ -137,15 +137,12 @@ Settings are stored as JSON in the platform config directory — for example `%A
     "~\\Pictures", "~\\Documents", "", "", ""
   ],
   "slideshow_secs": 3.0,
-  "panel_height": 120.0,
-  "show_panel": false,
   "language": "",
   "nav_mode": "loop",
   "sort_mode": "name_asc",
   "group_by": "none",
   "folder_order": "first",
   "slideshow_loop": true,
-  "panel_position": "bottom",
   "crop_thumbnails": false,
   "wall_cell": 180.0,
   "window_title_info": true,
@@ -173,14 +170,12 @@ Settings are stored as JSON in the platform config directory — for example `%A
 
 - `destinations` — nine folders for quick copy/move. `~` and `~/...` (or `~\...`) expand to the home directory.
 - `slideshow_secs` — slide interval in seconds (0.5–3600).
-- `panel_height` — thumbnail strip height in pixels (60–320); also the vertical strip width when the panel is on the left/right.
-- `show_panel` — show the thumbnail strip.
 - `language` — `""` follows the system language, or `zh-CN`, `en-US`, `de-DE`, `ru-RU`; unknown codes fall back to the system language.
 - `nav_mode` — `stop`, `loop`, or `next_folder` at the first/last image.
 - `sort_mode` — sort field and direction: `name_asc`, `name_desc`, `newest`, `oldest`, `largest`, `smallest`, plus `type_asc` / `type_desc`, `created_asc` / `created_desc`, `extension_asc` / `extension_desc`, `attributes_asc` / `attributes_desc`, `dimensions_asc` / `dimensions_desc`, `duration_asc` / `duration_desc`.
 - `group_by` — wall grouping: `none` or `name`, `modified`, `type`, `size`, `created`, `extension`, `attributes`, `dimensions`, `duration`.
 - `folder_order` — subfolder placement: `first` (before files) or `last` (after files).
-- `slideshow_loop`, `panel_position` (`bottom` / `top` / `left` / `right`), `crop_thumbnails`, `wall_cell` (90–320), `window_title_info`, `fullscreen_info_bar`, `show_status_bar` — general UI behavior.
+- `slideshow_loop`, `crop_thumbnails`, `wall_cell` (90–320), `window_title_info`, `fullscreen_info_bar`, `show_status_bar` — general UI behavior.
 - `theme` (`dark` / `light`), `accent_color` (RGB), `checkerboard`, `ui_scale` (0.8–1.5).
 - `scale_filter` (`nearest` / `bilinear` / `bicubic` / `lanczos3`), `smooth_upscaling`, `mipmaps`, `zoom_step` (0.05–1.0), `zoom_absolute`.
 - `wheel_zooms` — `false`: wheel navigates, `Ctrl`+wheel zooms; `true`: wheel zooms, `Ctrl`+wheel navigates.

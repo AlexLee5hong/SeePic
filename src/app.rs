@@ -1,5 +1,5 @@
 use crate::config::{
-    Config, FolderOrder, GroupBy, NavMode, PanelPosition, SortDirection, SortField, SortMode,
+    Config, FolderOrder, GroupBy, NavMode, SortDirection, SortField, SortMode,
 };
 use crate::gallery::{sibling_dir_with_images, Gallery};
 use crate::i18n::{K, Lang};
@@ -118,7 +118,6 @@ pub struct App {
     fullscreen: bool,
     slideshow: bool,
     slideshow_timer: f32,
-    show_panel: bool,
     panel: Panel,
     view: View,
     edit_mode: EditMode,
@@ -167,10 +166,6 @@ pub struct App {
     wall_scroll_dir: f32,
     /// 滚动停止后开始预加载的时间点（egui 时间，秒）
     wall_preload_at: f64,
-    /// 缩略图面板滚动位置、方向与预加载时间点
-    panel_scroll_offset: Vec2,
-    panel_scroll_dir: f32,
-    panel_preload_at: f64,
     /// 本帧各视图提交的缩略图请求（绘制结束后统一提交给后台线程池）
     thumb_wants: Vec<ThumbWant>,
     /// 启动时是否已完成首帧初始化加载
@@ -197,7 +192,6 @@ impl App {
         shortcuts::sanitize_config(&mut config);
         let lang = Lang::from_config(&config.language);
         let pal = Palette::from_config(&config);
-        let show_panel = config.show_panel;
         let (dir, file) = resolve_initial_path(initial_path.as_deref());
         let mut gallery = Gallery::with_settings(dir, config.sort_settings());
         if let Some(f) = &file {
@@ -237,7 +231,6 @@ impl App {
             fullscreen: false,
             slideshow: false,
             slideshow_timer: 0.0,
-            show_panel,
             panel: Panel::None,
             view: initial_view,
             edit_mode: EditMode::None,
@@ -271,9 +264,6 @@ impl App {
             wall_scroll_offset: Vec2::ZERO,
             wall_scroll_dir: 0.0,
             wall_preload_at: f64::INFINITY,
-            panel_scroll_offset: Vec2::ZERO,
-            panel_scroll_dir: 0.0,
-            panel_preload_at: f64::INFINITY,
             thumb_wants: Vec::new(),
             startup_done: false,
             settings_ui: SettingsUi::default(),
@@ -496,9 +486,6 @@ impl App {
         self.wall_scroll_offset = Vec2::ZERO;
         self.wall_scroll_dir = 0.0;
         self.wall_preload_at = f64::INFINITY;
-        self.panel_scroll_offset = Vec2::ZERO;
-        self.panel_scroll_dir = 0.0;
-        self.panel_preload_at = f64::INFINITY;
         self.thumbs.clear_failed();
         self.prefetcher.clear();
         self.hovered_prefetch = None;
@@ -920,13 +907,6 @@ impl App {
 
     // ───────────────────────────── 输入事件 ─────────────────────────────
 
-    /// 切换缩略图面板显示（并写入配置）
-    fn toggle_thumb_panel(&mut self) {
-        self.show_panel = !self.show_panel;
-        self.config.show_panel = self.show_panel;
-        self.config.save();
-    }
-
     fn toggle_panel(&mut self, target: Panel) {
         if self.panel == target {
             if target == Panel::Settings {
@@ -1132,10 +1112,6 @@ impl App {
                             self.view = View::Wall;
                             self.wall_scroll_pending = true;
                         }
-                        continue;
-                    }
-                    Key::Tab if !ctrl && !alt && !shift => {
-                        self.toggle_thumb_panel();
                         continue;
                     }
                     Key::Backspace if !ctrl && !alt && !shift => {
@@ -2020,168 +1996,6 @@ impl App {
         }
     }
 
-    /// 渲染缩略图面板（`vertical` 为左右两侧时纵向排列）
-    fn render_panel(&mut self, ui: &mut Ui, cc: &Context, vertical: bool) {
-        let thumb_size = (self.config.panel_height - 8.0).clamp(40.0, 312.0);
-        let px_size = thumb_pixel_size(thumb_size, cc.pixels_per_point());
-        let len = self.gallery.len();
-        let current_index = self.gallery.index;
-        let loading = self.view == View::Gallery && self.loading;
-        let crop = self.config.crop_thumbnails;
-        let pal = self.pal;
-        let mut goto_index: Option<usize> = None;
-        let mut visible_idx: Vec<usize> = Vec::new();
-        let mut preload_idx: Vec<usize> = Vec::new();
-        let now = cc.input(|i| i.time);
-
-        {
-            let gallery = &self.gallery;
-            let thumbs = &mut self.thumbs;
-            let mut draw = |ui: &mut Ui, visible_idx: &mut Vec<usize>, preload_idx: &mut Vec<usize>| {
-                let clip = ui.clip_rect();
-                let preload_rect = clip.expand(PRELOAD_MARGIN_PX);
-                for i in 0..len {
-                    let Some(file) = gallery.at(i) else {
-                        continue;
-                    };
-                    let thumb_rect =
-                        Rect::from_min_size(ui.next_widget_position(), Vec2::splat(thumb_size));
-                    if i == current_index && loading {
-                        ui.scroll_to_rect(thumb_rect, Some(Align::Center));
-                    }
-                    if clip.intersects(thumb_rect) {
-                        visible_idx.push(i);
-                        let bg =
-                            Rect::from_min_size(thumb_rect.min, Vec2::splat(thumb_size));
-                        let painter = ui.painter();
-                        painter.rect_filled(bg, 3.0, pal.card);
-                        if let Some(tex) = thumbs.get_mut(file, px_size) {
-                            let ts = tex.size_vec2();
-                            if ts.x > 0.0 && ts.y > 0.0 {
-                                let uv =
-                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                                if crop {
-                                    let s = (bg.width() / ts.x).max(bg.height() / ts.y);
-                                    let dst = Rect::from_center_size(bg.center(), ts * s);
-                                    ui.painter()
-                                        .with_clip_rect(bg.intersect(clip))
-                                        .image(tex.id(), dst, uv, Color32::WHITE);
-                                } else {
-                                    let inner = bg.shrink(3.0);
-                                    let s = (inner.width() / ts.x).min(inner.height() / ts.y);
-                                    let dst = Rect::from_center_size(inner.center(), ts * s);
-                                    ui.painter().image(tex.id(), dst, uv, Color32::WHITE);
-                                }
-                            }
-                        } else {
-                            let painter = ui.painter();
-                            painter.text(
-                                bg.center(),
-                                Align2::CENTER_CENTER,
-                                "…",
-                                FontId::proportional(16.0),
-                                pal.muted,
-                            );
-                        }
-
-                        // 高亮当前图片
-                        if i == current_index {
-                            let painter = ui.painter();
-                            painter.rect_stroke(
-                                bg,
-                                3.0,
-                                Stroke::new(2.0_f32, pal.accent),
-                            );
-                        } else if ui.rect_contains_pointer(bg) {
-                            let painter = ui.painter();
-                            painter.rect_stroke(
-                                bg,
-                                3.0,
-                                Stroke::new(1.0_f32, pal.muted),
-                            );
-                        }
-
-                        // 点击跳转
-                        let response =
-                            ui.interact(bg, Id::new(("thumb", i)), Sense::click());
-                        if response.clicked() {
-                            goto_index = Some(i);
-                        }
-                    } else if preload_rect.intersects(thumb_rect) {
-                        preload_idx.push(i);
-                    }
-                    ui.allocate_space(vec2(thumb_size + 4.0, thumb_size + 4.0));
-                }
-            };
-            let scroll_off;
-            if vertical {
-                let out = ScrollArea::vertical()
-                    .id_salt("thumb_panel_scroll_v")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        draw(ui, &mut visible_idx, &mut preload_idx);
-                    });
-                scroll_off = out.state.offset.y;
-            } else {
-                let out = ScrollArea::horizontal()
-                    .id_salt("thumb_panel_scroll_h")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            draw(ui, &mut visible_idx, &mut preload_idx);
-                        });
-                    });
-                scroll_off = out.state.offset.x;
-            }
-            self.track_panel_scroll(scroll_off, now);
-        }
-
-        // 按滚动方向排序：继续滚动时优先加载即将进入视口的项（qimgv 的 lastScrollDirection）
-        order_thumb_indices(&mut visible_idx, &mut preload_idx, self.panel_scroll_dir);
-        preload_idx.truncate(PRELOAD_MAX_ITEMS);
-        let preload_enabled = now >= self.panel_preload_at;
-        let visible: Vec<PathBuf> = visible_idx
-            .iter()
-            .filter_map(|&i| self.gallery.at(i).cloned())
-            .collect();
-        let preload: Vec<PathBuf> = if preload_enabled {
-            preload_idx
-                .iter()
-                .filter_map(|&i| self.gallery.at(i).cloned())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        self.thumb_wants.push(ThumbWant {
-            size: px_size,
-            visible,
-            preload,
-        });
-        if !preload_enabled && !preload_idx.is_empty() && self.panel_preload_at.is_finite() {
-            let wait = (self.panel_preload_at - now).max(0.0);
-            cc.request_repaint_after(std::time::Duration::from_secs_f64(wait));
-        }
-
-        if let Some(i) = goto_index {
-            self.gallery.goto(i);
-            if self.view == View::Gallery {
-                self.load_current(cc);
-            } else {
-                self.wall_scroll_pending = true;
-            }
-        }
-    }
-
-    /// 跟踪缩略图面板滚动：记录方向，并在滚动停止后延迟启动预加载
-    fn track_panel_scroll(&mut self, offset: f32, now: f64) {
-        let delta = offset - self.panel_scroll_offset.x;
-        if delta.abs() > 0.5 {
-            self.panel_scroll_dir = if delta > 0.0 { 1.0 } else { -1.0 };
-            self.panel_preload_at = now + PRELOAD_DELAY_SECS;
-        }
-        self.panel_scroll_offset.x = offset;
-    }
-
     /// 跟踪图片墙滚动：记录方向，并在滚动停止后延迟启动预加载
     fn track_wall_scroll(&mut self, offset: Vec2, now: f64) {
         let delta = offset.y - self.wall_scroll_offset.y;
@@ -2631,7 +2445,6 @@ impl App {
                                 K::HelpDisplayFullscreen,
                                 &[("key", &b(Action::Fullscreen))],
                             ));
-                            ui.label(lang.tr(K::HelpDisplayPanel));
                             ui.separator();
                             ui.heading(lang.tr(K::HelpPlayback));
                             ui.label(lang.tr_args(
@@ -2787,7 +2600,6 @@ impl App {
         self.settings_ui.capture = None;
         self.settings_ui.error = None;
 
-        self.show_panel = self.config.show_panel;
         self.thumbs.set_capacity(self.config.thumb_cache_size);
         if self.config.thumb_threads != old_thumb_threads {
             self.thumbs.set_thread_count(self.config.thumb_threads);
@@ -2850,7 +2662,7 @@ impl eframe::App for App {
             }
         }
 
-        // 每帧轮询缩略图生成结果（图片墙/面板共用）
+        // 每帧轮询缩略图生成结果（图片墙使用）
         self.thumb_wants.clear();
         let opts = self.thumb_texture_options();
         self.thumbs.poll(ctx.clone(), opts);
@@ -2910,7 +2722,7 @@ impl eframe::App for App {
             }
         }
 
-        // 底部/顶部/侧边面板必须先于中央面板布局，否则中央图片会被状态栏/缩略图覆盖。
+        // 底部状态栏必须先于中央面板布局，否则中央图片会被状态栏覆盖。
         if !self.fullscreen {
             if self.config.show_status_bar {
                 TopBottomPanel::bottom("status_bar")
@@ -2919,46 +2731,6 @@ impl eframe::App for App {
                     .show(ctx, |ui| {
                         self.render_status_bar(ui);
                     });
-            }
-
-            if self.show_panel {
-                let panel_h = self.config.panel_height;
-                match self.config.panel_position {
-                    PanelPosition::Bottom => {
-                        TopBottomPanel::bottom("thumb_panel")
-                            .exact_height(panel_h)
-                            .frame(Frame::none().fill(pal.panel))
-                            .show(ctx, |ui| {
-                                self.render_panel(ui, ctx, false);
-                            });
-                    }
-                    PanelPosition::Top => {
-                        TopBottomPanel::top("thumb_panel")
-                            .exact_height(panel_h)
-                            .frame(Frame::none().fill(pal.panel))
-                            .show(ctx, |ui| {
-                                self.render_panel(ui, ctx, false);
-                            });
-                    }
-                    PanelPosition::Left => {
-                        SidePanel::left("thumb_panel")
-                            .resizable(false)
-                            .exact_width(panel_h)
-                            .frame(Frame::none().fill(pal.panel))
-                            .show(ctx, |ui| {
-                                self.render_panel(ui, ctx, true);
-                            });
-                    }
-                    PanelPosition::Right => {
-                        SidePanel::right("thumb_panel")
-                            .resizable(false)
-                            .exact_width(panel_h)
-                            .frame(Frame::none().fill(pal.panel))
-                            .show(ctx, |ui| {
-                                self.render_panel(ui, ctx, true);
-                            });
-                    }
-                }
             }
         }
 

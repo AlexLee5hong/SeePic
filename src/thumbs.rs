@@ -34,7 +34,7 @@ pub struct ThumbKey {
     pub size: u32,
 }
 
-/// 一帧内某个视图（图片墙或缩略图面板）对缩略图的请求：
+/// 一帧内图片墙对缩略图的请求：
 /// `visible` 按绘制/滚动方向排好优先级，`preload` 为视口外预加载项
 pub struct ThumbWant {
     pub size: u32,
@@ -499,7 +499,7 @@ impl ThumbCache {
         self.disk.set_enabled(enabled);
     }
 
-    /// 更新当前各视图需要的缩略图（图片墙 / 缩略图面板可同时存在）。
+    /// 更新当前图片墙需要的缩略图。
     /// 先收集所有可见项（按传入顺序即优先级），再收集视口外预加载项；
     /// 用新的优先队列替换尚未开始的任务（等价于 qimgv 的 clearTasks + 重新提交）。
     pub fn set_wanted(&mut self, wants: &[ThumbWant]) {

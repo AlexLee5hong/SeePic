@@ -11,7 +11,7 @@ pub struct Palette {
     pub bg: Color32,
     /// 浮动窗口背景
     pub window: Color32,
-    /// 状态栏 / 缩略图面板背景
+    /// 状态栏背景
     pub panel: Color32,
     /// 左侧目录树背景
     pub sidebar: Color32,

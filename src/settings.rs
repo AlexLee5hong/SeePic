@@ -4,7 +4,7 @@
 //! 「取消」/标题栏关闭按钮直接丢弃草稿。
 
 use crate::config::{
-    Config, NavMode, PanelPosition, ScaleFilter, SortDirection, SortField, SortMode, ThemeMode,
+    Config, NavMode, ScaleFilter, SortDirection, SortField, SortMode, ThemeMode,
 };
 use crate::i18n::{K, Lang};
 use crate::shortcuts::{self, Action, Binding, Conflict, ACTIONS};
@@ -573,32 +573,9 @@ fn general_page(ui: &mut Ui, lang: Lang, pal: &Palette, draft: &mut Config) {
         });
     });
 
-    // 缩略图面板
-    group(ui, pal, lang.tr(K::PrefGroupThumbPanel), |ui| {
-        ui.checkbox(&mut draft.show_panel, lang.tr(K::PrefShowPanel));
+    // 图片墙
+    group(ui, pal, lang.tr(K::PrefGroupWall), |ui| {
         ui.checkbox(&mut draft.crop_thumbnails, lang.tr(K::PrefCropThumbs));
-        ui.horizontal(|ui| {
-            ui.label(lang.tr(K::PrefPanelPosition));
-            let options = [
-                (PanelPosition::Bottom, lang.tr(K::PrefPosBottom)),
-                (PanelPosition::Top, lang.tr(K::PrefPosTop)),
-                (PanelPosition::Left, lang.tr(K::PrefPosLeft)),
-                (PanelPosition::Right, lang.tr(K::PrefPosRight)),
-            ];
-            if let Some(v) = combo(
-                ui,
-                "pref_panel_pos",
-                draft.panel_position,
-                &options,
-                160.0,
-            ) {
-                draft.panel_position = v;
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(lang.tr(K::PrefPanelHeight));
-            drag_value(ui, &mut draft.panel_height, 60.0..=320.0, 2.0, " px");
-        });
         ui.horizontal(|ui| {
             ui.label(lang.tr(K::PrefWallCell));
             drag_value(ui, &mut draft.wall_cell, 90.0..=320.0, 2.0, " px");

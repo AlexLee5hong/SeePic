@@ -197,22 +197,6 @@ pub struct SortSettings {
     pub folder_order: FolderOrder,
 }
 
-/// 缩略图面板位置
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-#[serde(rename_all = "snake_case")]
-pub enum PanelPosition {
-    Bottom,
-    Top,
-    Left,
-    Right,
-}
-
-impl Default for PanelPosition {
-    fn default() -> Self {
-        Self::Bottom
-    }
-}
-
 /// 界面主题
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -253,10 +237,6 @@ pub struct Config {
     pub quick_access: Vec<String>,
     /// 幻灯片间隔（秒）
     pub slideshow_secs: f32,
-    /// 缩略图面板高度（像素）
-    pub panel_height: f32,
-    /// 是否显示缩略图面板
-    pub show_panel: bool,
 
     // ── 常规 ──
     /// 界面语言代码（"" 表示跟随系统）
@@ -271,8 +251,6 @@ pub struct Config {
     pub folder_order: FolderOrder,
     /// 幻灯片是否循环
     pub slideshow_loop: bool,
-    /// 缩略图面板位置
-    pub panel_position: PanelPosition,
     /// 缩略图是否裁剪填满方框
     pub crop_thumbnails: bool,
     /// 图片墙单个缩略图尺寸
@@ -343,8 +321,6 @@ impl Default for Config {
             ],
             quick_access: Vec::new(),
             slideshow_secs: 3.0,
-            panel_height: 120.0,
-            show_panel: false,
 
             language: String::new(),
             nav_mode: NavMode::Loop,
@@ -352,7 +328,6 @@ impl Default for Config {
             group_by: GroupBy::None,
             folder_order: FolderOrder::First,
             slideshow_loop: true,
-            panel_position: PanelPosition::Bottom,
             crop_thumbnails: false,
             wall_cell: 180.0,
             window_title_info: true,
@@ -409,7 +384,6 @@ impl Config {
         self.destinations.truncate(9);
         self.quick_access.retain(|s| !s.trim().is_empty());
         self.slideshow_secs = clamp_finite(self.slideshow_secs, 0.5, 3600.0, 3.0);
-        self.panel_height = clamp_finite(self.panel_height, 60.0, 320.0, 120.0);
         self.wall_cell = clamp_finite(self.wall_cell, 90.0, 320.0, 180.0);
         self.ui_scale = clamp_finite(self.ui_scale, 0.8, 1.5, 1.0);
         self.zoom_step = clamp_finite(self.zoom_step, 0.05, 1.0, 0.10);
@@ -503,9 +477,12 @@ mod tests {
 
     #[test]
     fn legacy_config_keeps_preferences_and_defaults_new_fields() {
-        let config: Config = serde_json::from_str(r#"{"show_panel":true}"#).unwrap();
-        assert!(config.show_panel);
-        assert_eq!(config.panel_height, Config::default().panel_height);
+        // 旧版本写入的缩略图面板字段应被忽略，其余配置正常读取
+        let config: Config = serde_json::from_str(
+            r#"{"show_panel":true,"panel_height":300.0,"panel_position":"left","language":"zh-CN"}"#,
+        )
+        .unwrap();
+        assert_eq!(config.language, "zh-CN");
         assert_eq!(config.destinations.len(), 9);
         assert_eq!(config.theme, ThemeMode::Dark);
         assert_eq!(config.nav_mode, NavMode::Loop);
@@ -535,7 +512,6 @@ mod tests {
         let mut config = Config {
             destinations: vec!["only".into()],
             slideshow_secs: 0.0,
-            panel_height: 9999.0,
             wall_cell: 1.0,
             ui_scale: f32::NAN,
             zoom_step: 50.0,
@@ -548,7 +524,6 @@ mod tests {
         assert_eq!(config.destinations.len(), 9);
         assert_eq!(config.destinations[0], "only");
         assert_eq!(config.slideshow_secs, 0.5);
-        assert_eq!(config.panel_height, 320.0);
         assert_eq!(config.wall_cell, 90.0);
         assert_eq!(config.ui_scale, 1.0);
         assert_eq!(config.zoom_step, 1.0);
@@ -575,7 +550,6 @@ mod tests {
             language: "en-US".into(),
             nav_mode: NavMode::NextFolder,
             sort_mode: SortMode::Newest,
-            panel_position: PanelPosition::Left,
             theme: ThemeMode::Light,
             scale_filter: ScaleFilter::Lanczos3,
             wheel_zooms: true,

@@ -16,7 +16,7 @@
 - **快速解码** —— JPEG 使用 zune-jpeg 的缩放解码（reduced IDCT），6000×4000 的照片只按实际显示尺寸解码。
 - **智能缩略图（qimgv 风格）** —— 后台线程池并行生成缩略图，可见项优先、按滚动方向排序、滚动停止后延迟预加载视口外区域；缩略图保存到硬盘缓存（PNG，内嵌源文件修改时间与大小用于校验），再次打开目录直接读取而无需重新生成；内存中的纹理缓存仍按 LRU 限制上限。
 - **缩放质量** —— 最近邻 / 双线性 / 双三次 / Lanczos3 重采样、平滑放大、mipmap 平滑缩小，以及相对或绝对缩放步长。
-- **缩略图面板与图片墙** —— 面板可置于底部、顶部、左侧或右侧；缩略图可裁剪填满；图片墙缩略图尺寸可调；缩略图纹理缓存数量可配置（32–1024）。
+- **图片墙与缩略图** —— 缩略图可裁剪填满；图片墙缩略图尺寸可调（90–320 px）；缩略图纹理缓存数量可配置（32–1024）。
 - **外观** —— 深色/浅色主题、自定义强调色、80%–150% 界面缩放，透明图片下方可绘制棋盘格。
 - **EXIF 信息面板**（`I`），状态栏显示图片原始分辨率。
 - **快速复制 / 移动**（`C` / `M`）到 9 个可配置目标目录（首选项中提供文件夹选择器），按 `1`–`9` 选择。
@@ -119,7 +119,7 @@ target\release\seepic.exe "C:\path\to\photos"
 
 | 标签页 | 设置内容 |
 | --- | --- |
-| **常规** | 界面语言、到达文件夹边界时的行为、排序方式、幻灯片循环与间隔、缩略图面板显示/位置/高度、裁剪缩略图、图片墙缩略图尺寸、窗口标题图片信息、全屏信息条、状态栏、9 个快速复制/移动目标目录 |
+| **常规** | 界面语言、到达文件夹边界时的行为、排序方式、幻灯片循环与间隔、裁剪缩略图、图片墙缩略图尺寸、窗口标题图片信息、全屏信息条、状态栏、9 个快速复制/移动目标目录 |
 | **外观** | 深色/浅色主题、强调色、透明图片棋盘格、界面缩放（80%–150%） |
 | **缩放** | 缩放滤波器、平滑放大、平滑缩小（mipmap）、缩放步长、相对/绝对步长 |
 | **控制** | 鼠标滚轮行为、可重绑定快捷键表（按键录入、冲突提示、恢复默认快捷键） |
@@ -137,15 +137,12 @@ target\release\seepic.exe "C:\path\to\photos"
     "~\\Pictures", "~\\Documents", "", "", ""
   ],
   "slideshow_secs": 3.0,
-  "panel_height": 120.0,
-  "show_panel": false,
   "language": "",
   "nav_mode": "loop",
   "sort_mode": "name_asc",
   "group_by": "none",
   "folder_order": "first",
   "slideshow_loop": true,
-  "panel_position": "bottom",
   "crop_thumbnails": false,
   "wall_cell": 180.0,
   "window_title_info": true,
@@ -173,14 +170,12 @@ target\release\seepic.exe "C:\path\to\photos"
 
 - `destinations` —— 快速复制 / 移动的 9 个目标目录；`~` 和 `~/...`（或 `~\...`）会展开为用户主目录。
 - `slideshow_secs` —— 幻灯片间隔，单位秒（0.5–3600）。
-- `panel_height` —— 缩略图面板高度，单位像素（60–320）；面板在左/右侧时表示纵向面板宽度。
-- `show_panel` —— 是否显示缩略图面板。
 - `language` —— `""` 跟随系统语言，也可填 `zh-CN`、`en-US`、`de-DE`、`ru-RU`；无法识别的代码回退到系统语言。
 - `nav_mode` —— 到达首/尾图片时的行为：`stop`（不操作）、`loop`（当前文件夹循环）、`next_folder`（跳到相邻的含图片文件夹）。
 - `sort_mode` —— 排序字段与方向：`name_asc`、`name_desc`、`newest`、`oldest`、`largest`、`smallest`，以及 `type_asc` / `type_desc`、`created_asc` / `created_desc`、`extension_asc` / `extension_desc`、`attributes_asc` / `attributes_desc`、`dimensions_asc` / `dimensions_desc`、`duration_asc` / `duration_desc`。
 - `group_by` —— 图片墙分组依据：`none`（不分组）或与排序字段同名的 `name`、`modified`、`type`、`size`、`created`、`extension`、`attributes`、`dimensions`、`duration`。
 - `folder_order` —— 子文件夹位置：`first`（排在文件前面）或 `last`（排在文件后面）。
-- `slideshow_loop`、`panel_position`（`bottom` / `top` / `left` / `right`）、`crop_thumbnails`、`wall_cell`（90–320）、`window_title_info`、`fullscreen_info_bar`、`show_status_bar` —— 常规界面行为。
+- `slideshow_loop`、`crop_thumbnails`、`wall_cell`（90–320）、`window_title_info`、`fullscreen_info_bar`、`show_status_bar` —— 常规界面行为。
 - `theme`（`dark` / `light`）、`accent_color`（RGB）、`checkerboard`、`ui_scale`（0.8–1.5）。
 - `scale_filter`（`nearest` / `bilinear` / `bicubic` / `lanczos3`）、`smooth_upscaling`、`mipmaps`、`zoom_step`（0.05–1.0）、`zoom_absolute`。
 - `wheel_zooms` —— `false`：滚轮翻图、`Ctrl`+滚轮缩放；`true`：滚轮缩放、`Ctrl`+滚轮翻图。
