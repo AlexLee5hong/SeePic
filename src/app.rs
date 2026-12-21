@@ -1,6 +1,8 @@
-use crate::config::{Config, FolderOrder, GroupBy, NavMode, SortDirection, SortField, SortMode};
+use crate::config::{
+    Config, FolderOrder, GroupBy, NavMode, SortDirection, SortField, SortMode, WallViewMode,
+};
 use crate::file_ops::{self, MoveError, MoveItem};
-use crate::gallery::{sibling_dir_with_images, Gallery};
+use crate::gallery::{sibling_dir_with_images, Gallery, WallEntry};
 use crate::i18n::{Lang, K};
 use crate::loader::{image_texture_options, ImageLoadParams, ImageLoader, ImagePrefetcher, Loaded};
 use crate::settings::{self, SettingsResult, SettingsUi};
@@ -214,6 +216,8 @@ pub struct App {
     sort_menu_open: bool,
     /// 排序菜单展开的子菜单
     sort_submenu: SortSubmenu,
+    /// 图片墙视图模式菜单是否展开
+    wall_view_menu_open: bool,
     /// 排序按钮屏幕矩形（用于菜单定位与点击外部关闭）
     sort_button_rect: Rect,
     /// 最近一次从图片墙拖出文件的结束时间（用于忽略拖回自身窗口产生的 dropped_files）
@@ -323,6 +327,7 @@ impl App {
             last_title: String::new(),
             sort_menu_open: false,
             sort_submenu: SortSubmenu::None,
+            wall_view_menu_open: false,
             sort_button_rect: Rect::NOTHING,
             drag_out_ended: None,
             pending_drag_out: None,
@@ -2144,9 +2149,13 @@ impl App {
             ui.add_space(6.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(4.0);
-                self.draw_sort_button(ui);
-                ui.add_space(2.0);
                 self.draw_settings_button(ui);
+                ui.add_space(2.0);
+                self.draw_sort_button(ui);
+                if is_wall {
+                    self.draw_wall_view_options(ui);
+                    self.draw_wall_size_slider(ui);
+                }
                 ui.add_space(8.0);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let max_w = ui.available_width().max(0.0);
@@ -2186,6 +2195,78 @@ impl App {
                 });
             });
         });
+    }
+
+    /// qimgv 风格的图片墙视图选项：模式通过按钮菜单选择，缩略图大小保留为无文字滑块。
+    fn draw_wall_view_options(&mut self, ui: &mut Ui) {
+        let lang = self.lang;
+        let (button_rect, button_response) =
+            ui.allocate_exact_size(vec2(30.0, 26.0), Sense::click());
+        if self.wall_view_menu_open || button_response.hovered() {
+            ui.painter().rect_filled(button_rect, 5.0, self.pal.hover);
+        }
+        let icon_color = if self.wall_view_menu_open || button_response.hovered() {
+            self.pal.text
+        } else {
+            self.pal.muted
+        };
+        let square = 5.5;
+        let gap = 2.0;
+        let icon_size = square * 2.0 + gap;
+        let icon_min = button_rect.center() - vec2(icon_size, icon_size) * 0.5;
+        for row in 0..2 {
+            for col in 0..2 {
+                let min = icon_min + vec2(col as f32 * (square + gap), row as f32 * (square + gap));
+                ui.painter().rect_filled(
+                    Rect::from_min_size(min, vec2(square, square)),
+                    0.8,
+                    icon_color,
+                );
+            }
+        }
+        if button_response.clicked() {
+            self.wall_view_menu_open = !self.wall_view_menu_open;
+        }
+        if self.wall_view_menu_open {
+            Area::new(Id::new("wall_view_options"))
+                .order(Order::Foreground)
+                .fixed_pos(pos2(button_rect.left() - 178.0, button_rect.bottom() + 4.0))
+                .show(ui.ctx(), |ui| {
+                    Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(178.0);
+                        ui.label(RichText::new(lang.tr(K::WallViewOptions)).color(self.pal.muted));
+                        let options = [
+                            (WallViewMode::Simple, K::WallViewSimple),
+                            (WallViewMode::Extended, K::WallViewExtended),
+                            (WallViewMode::ExtendedFolders, K::WallViewExtendedFolders),
+                        ];
+                        for (mode, key) in options {
+                            if ui
+                                .radio_value(&mut self.config.wall_view_mode, mode, lang.tr(key))
+                                .clicked()
+                            {
+                                self.config.save();
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    });
+                });
+        }
+    }
+
+    /// 图片墙缩略图大小滑块：只显示滑块，不显示文字或数值。
+    fn draw_wall_size_slider(&mut self, ui: &mut Ui) {
+        let changed = ui
+            .add_sized(
+                [110.0, 20.0],
+                Slider::new(&mut self.config.wall_cell, 90.0..=320.0).show_value(false),
+            )
+            .changed();
+        if changed {
+            self.config.sanitize();
+            self.config.save();
+            ui.ctx().request_repaint();
+        }
     }
 
     /// 全屏信息条文本
@@ -2720,7 +2801,9 @@ impl App {
         }
 
         let cell = self.config.wall_cell.clamp(90.0, 320.0);
-        let label_h = 20.0;
+        let show_names = self.config.wall_view_mode != WallViewMode::Simple;
+        let show_folders = self.config.wall_view_mode == WallViewMode::ExtendedFolders;
+        let label_h = if show_names { 20.0 } else { 0.0 };
         let gap = 12.0;
         let group_header_h = 30.0;
         let crop = self.config.crop_thumbnails;
@@ -2728,13 +2811,19 @@ impl App {
         let avail_w = ui.available_width().max(cell + gap);
         let cols = (((avail_w + gap) / (cell + gap)).floor() as usize).max(1);
         let grid_w = cols as f32 * (cell + gap) - gap;
-        let wall_len = self.gallery.wall_items().len();
+        let items: Vec<WallEntry> = self
+            .gallery
+            .wall_items()
+            .iter()
+            .filter(|entry| show_folders || !entry.is_dir)
+            .cloned()
+            .collect();
+        let wall_len = items.len();
 
         // 先计算所有分组标题与卡片的纵向位置，再懒加载可见缩略图
         let mut slots: Vec<WallSlot> = Vec::new();
         let mut y = gap;
         if self.gallery.active_group_by() != GroupBy::None && wall_len > 0 {
-            let items = self.gallery.wall_items();
             let mut i = 0usize;
             while i < wall_len {
                 let key = self.gallery.group_for(&items[i].path).unwrap_or_default();
@@ -2816,10 +2905,7 @@ impl App {
                 let clip = ui.clip_rect();
                 let preload_rect = clip.expand(PRELOAD_MARGIN_PX);
 
-                let gallery = &self.gallery;
                 let thumbs = &mut self.thumbs;
-                let items = gallery.wall_items();
-
                 for slot in &slots {
                     match slot {
                         WallSlot::Header { y, label } => {
@@ -2965,25 +3051,27 @@ impl App {
                                 painter.rect_stroke(img_box, 6.0, Stroke::new(1.5_f32, pal.muted));
                             }
 
-                            // 文件名（截断）
-                            let name = entry
-                                .path
-                                .file_name()
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or_default();
-                            let max_chars = ((cell / 7.5).floor() as usize).max(6);
-                            let shown = truncate_name(&name, max_chars);
-                            painter.text(
-                                pos2(img_box.center().x, img_box.max.y + label_h * 0.5),
-                                Align2::CENTER_CENTER,
-                                shown,
-                                FontId::proportional(12.0),
-                                if selected || resp.hovered() || is_drop_target {
-                                    pal.text
-                                } else {
-                                    pal.muted
-                                },
-                            );
+                            if show_names {
+                                // 文件名（截断）
+                                let name = entry
+                                    .path
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                let max_chars = ((cell / 7.5).floor() as usize).max(6);
+                                let shown = truncate_name(&name, max_chars);
+                                painter.text(
+                                    pos2(img_box.center().x, img_box.max.y + label_h * 0.5),
+                                    Align2::CENTER_CENTER,
+                                    shown,
+                                    FontId::proportional(12.0),
+                                    if selected || resp.hovered() || is_drop_target {
+                                        pal.text
+                                    } else {
+                                        pal.muted
+                                    },
+                                );
+                            }
 
                             if !drag_active {
                                 if resp.double_clicked() {

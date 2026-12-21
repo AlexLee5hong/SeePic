@@ -87,6 +87,21 @@ pub enum FolderOrder {
     Last,
 }
 
+/// 图片墙显示内容。对应 qimgv 的 Simple / Extended / Extended + Folders。
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum WallViewMode {
+    Simple,
+    Extended,
+    ExtendedFolders,
+}
+
+impl Default for WallViewMode {
+    fn default() -> Self {
+        Self::ExtendedFolders
+    }
+}
+
 impl Default for FolderOrder {
     fn default() -> Self {
         Self::First
@@ -255,6 +270,8 @@ pub struct Config {
     pub crop_thumbnails: bool,
     /// 图片墙单个缩略图尺寸
     pub wall_cell: f32,
+    /// 图片墙显示模式：仅图片、图片+文件名、图片+文件名+文件夹
+    pub wall_view_mode: WallViewMode,
     /// 窗口标题显示图片信息
     pub window_title_info: bool,
     /// 全屏时显示信息条
@@ -330,6 +347,7 @@ impl Default for Config {
             slideshow_loop: true,
             crop_thumbnails: false,
             wall_cell: 180.0,
+            wall_view_mode: WallViewMode::ExtendedFolders,
             window_title_info: true,
             fullscreen_info_bar: true,
             show_status_bar: true,

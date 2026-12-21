@@ -582,12 +582,12 @@ impl ThumbCache {
 
     fn evict_if_needed(&mut self) {
         while self.cache.len() > self.max_cache {
-            // 优先淘汰当前不再需要的旧纹理；若都已过期再从最久未使用的开始
-            let idx = self
-                .order
-                .iter()
-                .position(|k| !self.wanted.contains(k))
-                .unwrap_or(0);
+            // 优先淘汰当前不再需要的旧纹理。
+            // 如果当前视口本身就超过缓存上限，不要强制淘汰仍在显示的纹理；
+            // 否则下一帧会立刻重新排队生成它，密集的小缩略图会在图片与“…”之间闪烁。
+            let Some(idx) = self.order.iter().position(|k| !self.wanted.contains(k)) else {
+                break;
+            };
             let Some(old) = self.order.remove(idx) else {
                 break;
             };
