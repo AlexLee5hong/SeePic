@@ -2338,10 +2338,6 @@ impl App {
         if open || resp.hovered() {
             painter.rect_filled(rect, 5.0, pal.hover);
         }
-        if open {
-            painter.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, pal.accent));
-        }
-
         // 排序图标：三条从长到短的横线
         let color = if open || resp.hovered() {
             pal.text
@@ -2379,10 +2375,6 @@ impl App {
         if open || resp.hovered() {
             painter.rect_filled(rect, 5.0, pal.hover);
         }
-        if open {
-            painter.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, pal.accent));
-        }
-
         // 齿轮图标：圆环 + 8 个齿 + 中心孔
         let color = if open || resp.hovered() {
             pal.text
