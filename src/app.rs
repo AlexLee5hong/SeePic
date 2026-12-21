@@ -13,6 +13,7 @@ use crate::thumbs::{
     thumb_pixel_size, ThumbCache, ThumbWant, PRELOAD_DELAY_SECS, PRELOAD_MARGIN_PX,
     PRELOAD_MAX_ITEMS,
 };
+use egui::containers::scroll_area::ScrollBarVisibility;
 use egui::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -117,6 +118,9 @@ const SORT_GROUPS: [GroupBy; 10] = [
     GroupBy::Dimensions,
     GroupBy::Duration,
 ];
+
+/// 排序菜单与 egui 默认 Button/Body 文本保持一致（视图选项使用 12.5px）。
+const SORT_MENU_FONT_SIZE: f32 = 12.5;
 
 /// 应用主状态
 pub struct App {
@@ -2421,8 +2425,12 @@ impl App {
         let screen = ctx.screen_rect();
         let anchor = self.sort_button_rect;
 
-        const MENU_W: f32 = 324.0;
-        const CONTENT_W: f32 = 312.0;
+        const MENU_W: f32 = 300.0;
+        const CONTENT_W: f32 = 288.0;
+        const TITLE_H: f32 = 26.0;
+        const ROW_H: f32 = 30.0;
+        const DIR_H: f32 = 32.0;
+        const SUB_ROW_H: f32 = 30.0;
         let x = (anchor.right() - MENU_W).clamp(
             screen.left() + 8.0,
             (screen.right() - MENU_W - 8.0).max(screen.left() + 8.0),
@@ -2431,6 +2439,9 @@ impl App {
         let max_scroll_h = (screen.bottom() - y - 20.0)
             .max(140.0)
             .min((screen.height() - 16.0).max(140.0));
+        // `sort_menu_frame` 上下各有 6px 内边距，Area 的 default_size 是外框尺寸，
+        // 因此需要把这 12px 加回去，否则内容刚好卡在临界值时会误触发滚动条。
+        let menu_default_h = (max_scroll_h + 12.0).min(592.0);
 
         // 菜单配色（深色主题贴近截图中的深灰浮层）
         let is_light = pal.light;
@@ -2475,26 +2486,32 @@ impl App {
         let area = Area::new(Id::new("sort_menu"))
             .order(Order::Foreground)
             .fixed_pos(pos2(x, y))
-            .default_size(vec2(MENU_W, max_scroll_h.min(580.0)))
+            .default_size(vec2(MENU_W, menu_default_h))
             .show(ctx, |ui| {
                 sort_menu_frame(&pal).show(ui, |ui| {
+                    // 菜单行高已精确控制，清掉 egui 默认的 3px 行间距，
+                    // 避免 9 个排序项累计后撑出纵向滚动条。
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     ui.set_width(CONTENT_W);
                     ScrollArea::vertical()
                         .id_salt("sort_menu_scroll")
                         .max_height(max_scroll_h)
                         .auto_shrink([false, true])
+                        .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
                         .show(ui, |ui| {
+                            // ScrollArea 会创建独立的子 Ui，需在这里再次清除默认行间距。
+                            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                             ui.set_width(CONTENT_W);
 
                             // 标题：排序方式
                             ui.allocate_ui_with_layout(
-                                vec2(CONTENT_W, 30.0),
+                                vec2(CONTENT_W, TITLE_H),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     ui.add_space(12.0);
                                     ui.label(
                                         RichText::new(lang.tr(K::SortMenuTitle))
-                                            .size(14.0)
+                                            .size(SORT_MENU_FONT_SIZE)
                                             .color(muted_text),
                                     );
                                 },
@@ -2505,7 +2522,7 @@ impl App {
                                 let resp = sort_menu_row(
                                     ui,
                                     CONTENT_W,
-                                    34.0,
+                                    ROW_H,
                                     sort_field_label(lang, field),
                                     field == cur_field,
                                     None,
@@ -2523,10 +2540,10 @@ impl App {
                             // 递增 / 递减
                             ui.add_space(3.0);
                             let (bar_rect, _) =
-                                ui.allocate_exact_size(vec2(CONTENT_W, 38.0), Sense::hover());
+                                ui.allocate_exact_size(vec2(CONTENT_W, DIR_H), Sense::hover());
                             let track = Rect::from_min_max(
-                                bar_rect.min + vec2(10.0, 4.0),
-                                bar_rect.max - vec2(10.0, 4.0),
+                                bar_rect.min + vec2(10.0, 2.0),
+                                bar_rect.max - vec2(10.0, 2.0),
                             );
                             {
                                 let painter = ui.painter();
@@ -2583,7 +2600,7 @@ impl App {
                                     rect.center(),
                                     Align2::CENTER_CENTER,
                                     label,
-                                    FontId::proportional(14.0),
+                                    FontId::proportional(SORT_MENU_FONT_SIZE),
                                     color,
                                 );
                                 if resp.clicked() {
@@ -2603,7 +2620,7 @@ impl App {
                             let resp = sort_menu_row(
                                 ui,
                                 CONTENT_W,
-                                36.0,
+                                ROW_H,
                                 lang.tr(K::SortGroupBy),
                                 false,
                                 Some(&group_value),
@@ -2631,7 +2648,7 @@ impl App {
                             let resp = sort_menu_row(
                                 ui,
                                 CONTENT_W,
-                                36.0,
+                                ROW_H,
                                 lang.tr(K::SortFolders),
                                 false,
                                 Some(folder_value),
@@ -2673,26 +2690,29 @@ impl App {
                 SortSubmenu::Folder => 2,
                 SortSubmenu::None => 0,
             };
-            let approx_h = item_count as f32 * 33.0 + 14.0;
+            let approx_h = item_count as f32 * SUB_ROW_H + 12.0;
             let mut sx = main_rect.right() - 6.0;
             if sx + sub_w > screen.right() - 8.0 {
                 sx = main_rect.left() - sub_w + 6.0;
             }
             let sy = row_rect.top().max(screen.top() + 8.0);
             let sub_max_h = (screen.height() - 16.0).max(140.0);
-            let sub_default_h = (approx_h + 130.0).min(sub_max_h);
+            let sub_default_h = (approx_h + 12.0).min(sub_max_h + 12.0);
             let sub_area = Area::new(Id::new("sort_submenu"))
                 .order(Order::Foreground)
                 .fixed_pos(pos2(sx, sy))
                 .default_size(vec2(sub_w, sub_default_h))
                 .show(ctx, |ui| {
                     sort_menu_frame(&pal).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                         ui.set_width(sub_content_w);
                         ScrollArea::vertical()
                             .id_salt("sort_submenu_scroll")
                             .max_height(sub_max_h)
                             .auto_shrink([false, true])
+                            .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
                             .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                                 ui.set_width(sub_content_w);
                                 match open_sub {
                                     SortSubmenu::Group => {
@@ -2701,7 +2721,7 @@ impl App {
                                             let resp = sort_menu_row(
                                                 ui,
                                                 sub_content_w,
-                                                33.0,
+                                                SUB_ROW_H,
                                                 &label,
                                                 group == cur_group,
                                                 None,
@@ -2724,7 +2744,7 @@ impl App {
                                             let resp = sort_menu_row(
                                                 ui,
                                                 sub_content_w,
-                                                33.0,
+                                                SUB_ROW_H,
                                                 label,
                                                 order == cur_folder,
                                                 None,
@@ -4254,7 +4274,7 @@ fn sort_menu_row(
         pos2(rect.left() + 30.0, cy),
         Align2::LEFT_CENTER,
         text,
-        FontId::proportional(15.0),
+        FontId::proportional(SORT_MENU_FONT_SIZE),
         if selected { pal.text } else { normal_text },
     );
     let mut right_x = rect.right() - 10.0;
@@ -4273,7 +4293,7 @@ fn sort_menu_row(
             pos2(right_x, cy),
             Align2::RIGHT_CENTER,
             value,
-            FontId::proportional(13.5),
+            FontId::proportional(SORT_MENU_FONT_SIZE),
             muted_text,
         );
     }
