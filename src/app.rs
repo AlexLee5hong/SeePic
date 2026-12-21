@@ -3,7 +3,9 @@ use crate::config::{
 };
 use crate::gallery::{sibling_dir_with_images, Gallery};
 use crate::i18n::{K, Lang};
-use crate::loader::{image_texture_options, ImageLoadParams, ImageLoader, Loaded};
+use crate::loader::{
+    image_texture_options, ImageLoadParams, ImageLoader, ImagePrefetcher, Loaded,
+};
 use crate::settings::{self, SettingsResult, SettingsUi};
 use crate::shortcuts::{self, Action};
 use crate::sidebar::SidebarState;
@@ -97,6 +99,10 @@ pub struct App {
     lang: Lang,
     pal: Palette,
     loader: ImageLoader,
+    /// 鼠标悬停时预加载全屏图片的缓存（双击打开时直接复用）
+    prefetcher: ImagePrefetcher,
+    /// 当前已发起过预加载的悬停路径与参数（避免每帧重复请求）
+    hovered_prefetch: Option<(PathBuf, ImageLoadParams)>,
     thumbs: ThumbCache,
     sidebar_state: SidebarState,
     /// 侧边栏是否可见
@@ -217,6 +223,8 @@ impl App {
             lang,
             pal,
             loader: ImageLoader::new(),
+            prefetcher: ImagePrefetcher::new(),
+            hovered_prefetch: None,
             thumbs,
             sidebar_state: SidebarState::default(),
             show_sidebar: true,
@@ -343,16 +351,64 @@ impl App {
                 return;
             }
         };
+        let params = self.load_params();
+        // 悬停时已经预加载好全屏纹理：直接切换，避免解码等待和先显示低清图的拉伸感
+        if let Some(loaded) = self.prefetcher.take(&path, params) {
+            self.loaded = Some(loaded);
+            self.loading = false;
+            self.load_error = false;
+            self.reset_view_state();
+            cc.request_repaint();
+            return;
+        }
         self.loading = true;
         self.load_error = false;
-        let params = self.load_params();
         self.loader.request(path, cc.clone(), params);
-        // 重置视图状态
+        self.reset_view_state();
+    }
+
+    fn reset_view_state(&mut self) {
         self.zoom = 1.0;
         self.pan = Vec2::ZERO;
         self.fit_mode = FitMode::Window;
         self.crop_start = None;
         self.crop_current = None;
+    }
+
+    /// 正在等待主加载器时，如果同路径的悬停预加载结果先完成，直接切换显示
+    fn adopt_prefetched_if_loading(&mut self, cc: &Context) {
+        if self.view != View::Gallery || !self.loading {
+            return;
+        }
+        let Some(path) = self.gallery.current().cloned() else {
+            return;
+        };
+        let params = self.load_params();
+        if let Some(loaded) = self.prefetcher.take(&path, params) {
+            self.loaded = Some(loaded);
+            self.loading = false;
+            self.load_error = false;
+            cc.request_repaint();
+        }
+    }
+
+    /// 图片墙悬停项变化时提交全屏预加载；离开卡片时允许再次进入重新触发
+    fn update_hover_prefetch(&mut self, hovered: Option<PathBuf>, cc: &Context) {
+        let params = self.load_params();
+        let key = hovered.map(|p| (p, params));
+        if self.hovered_prefetch == key {
+            return;
+        }
+        self.hovered_prefetch = key.clone();
+        if let Some((path, params)) = key {
+            let already_loaded = self
+                .loaded
+                .as_ref()
+                .is_some_and(|loaded| loaded.path == path);
+            if !already_loaded {
+                self.prefetcher.request(path, cc.clone(), params);
+            }
+        }
     }
 
     /// 轮询加载结果
@@ -444,6 +500,8 @@ impl App {
         self.panel_scroll_dir = 0.0;
         self.panel_preload_at = f64::INFINITY;
         self.thumbs.clear_failed();
+        self.prefetcher.clear();
+        self.hovered_prefetch = None;
     }
 
     /// 切换到同级的另一个目录（保持当前视图和幻灯片状态）
@@ -560,6 +618,7 @@ impl App {
                 match rotate_image_file(&path, deg, quality) {
                     Ok(()) => {
                         self.thumbs.invalidate(&path);
+                        self.prefetcher.invalidate(&path);
                         let deg_text = deg.to_string();
                         self.set_status_args(K::StatusRotated, &[("deg", &deg_text)]);
                         self.load_current(cc);
@@ -612,6 +671,7 @@ impl App {
                     match resize_image_file(&path, w, h, filter, quality) {
                         Ok(()) => {
                             self.thumbs.invalidate(&path);
+                            self.prefetcher.invalidate(&path);
                             let ws = w.to_string();
                             let hs = h.to_string();
                             self.set_status_args(K::StatusResized, &[("w", &ws), ("h", &hs)]);
@@ -629,6 +689,7 @@ impl App {
                     match crop_image_file(&path, rect, quality) {
                         Ok(()) => {
                             self.thumbs.invalidate(&path);
+                            self.prefetcher.invalidate(&path);
                             self.set_status(K::StatusCropped);
                             self.load_current(cc);
                         }
@@ -695,6 +756,7 @@ impl App {
                     self.set_status(K::StatusTrashed);
                 }
                 self.thumbs.invalidate(&path);
+                self.prefetcher.invalidate(&path);
                 if let Some(real) = self.gallery.files.iter().position(|p| p == &path) {
                     self.gallery.remove_file(real);
                 }
@@ -727,6 +789,7 @@ impl App {
             match save_image_file(&path, &path, quality) {
                 Ok(()) => {
                     self.thumbs.invalidate(&path);
+                    self.prefetcher.invalidate(&path);
                     self.set_status(K::StatusSaved);
                     self.load_current(cc);
                 }
@@ -802,6 +865,7 @@ impl App {
                         Ok(()) => {
                             let dest = dest_path.display().to_string();
                             self.thumbs.invalidate(&path);
+                            self.prefetcher.invalidate(&path);
                             self.set_status_args(K::StatusMoved, &[("path", &dest)]);
                             self.gallery.rescan();
                             if self.view == View::Gallery {
@@ -2260,6 +2324,7 @@ impl App {
         let scroll_pending = self.wall_scroll_pending;
         let mut clicked: Option<usize> = None;
         let mut double_clicked = false;
+        let mut hovered_index: Option<usize> = None;
         let mut folder_clicked: Option<PathBuf> = None;
         let mut visible_idx: Vec<usize> = Vec::new();
         let mut preload_idx: Vec<usize> = Vec::new();
@@ -2335,13 +2400,14 @@ impl App {
                                 visible_idx.push(di);
                             }
 
-                            let resp = ui
-                                .interact(
-                                    card_rect,
-                                    Id::new(("wall_item", *wall_index)),
-                                    Sense::click(),
-                                )
-                                .on_hover_cursor(CursorIcon::PointingHand);
+                            let resp = ui.interact(
+                                card_rect,
+                                Id::new(("wall_item", *wall_index)),
+                                Sense::click(),
+                            );
+                            if !entry.is_dir && resp.hovered() {
+                                hovered_index = entry.image_index;
+                            }
 
                             let painter = ui.painter();
                             let img_box = Rect::from_min_size(card_min, Vec2::splat(cell));
@@ -2489,6 +2555,13 @@ impl App {
             }
             cc.request_repaint();
         }
+        // 鼠标经过图片卡片即开始预加载全屏图；双击打开时直接复用缓存
+        let hover_path = if double_clicked {
+            None
+        } else {
+            hovered_index.and_then(|i| self.gallery.at(i).cloned())
+        };
+        self.update_hover_prefetch(hover_path, cc);
     }
 
     /// 渲染面板窗口（EXIF、帮助、设置、快速复制/移动）
@@ -2725,6 +2798,9 @@ impl App {
             // 采样选项属于纹理创建参数，清掉旧缩略图让它们按新选项重建
             self.thumbs.clear();
         }
+        // 缩放/采样设置或语言主题变更后，预加载缓存也一并失效
+        self.prefetcher.clear();
+        self.hovered_prefetch = None;
         if old_sort != self.config.sort_settings() {
             self.gallery.set_sort_settings(self.config.sort_settings());
         }
@@ -2761,6 +2837,11 @@ impl eframe::App for App {
 
         // 轮询加载结果
         self.poll_loader(ctx);
+        // 轮询悬停预加载结果；若当前正在加载的图片刚好预加载完成，直接采用
+        let prefetch_params = self.load_params();
+        let loaded_path = self.loaded.as_ref().map(|l| l.path.clone());
+        self.prefetcher.poll(prefetch_params, loaded_path.as_deref());
+        self.adopt_prefetched_if_loading(ctx);
 
         // 首帧：若以单图视图启动（命令行传了图片文件），加载该图片
         if !self.startup_done {

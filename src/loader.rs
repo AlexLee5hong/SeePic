@@ -1,7 +1,10 @@
 use crate::config::ScaleFilter;
 use egui::{Color32, ColorImage, TextureFilter, TextureHandle, TextureOptions, TextureWrapMode};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 
 /// 根据“缩放质量”设置生成纹理采样选项（平滑放大 + 可选 mipmap 平滑缩小）
@@ -183,6 +186,223 @@ impl ImageLoader {
     }
 }
 
+/// 悬停预加载的全屏图缓存：最多保留几张（按像素字节数与条目数双重限制），
+/// 避免鼠标扫过图片墙时把大量全屏纹理常驻内存。
+const PREFETCH_CACHE_MAX_ENTRIES: usize = 3;
+const PREFETCH_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+enum PrefetchEvent {
+    Done {
+        generation: u64,
+        params: ImageLoadParams,
+        loaded: Loaded,
+    },
+    Err {
+        generation: u64,
+        path: PathBuf,
+    },
+}
+
+struct PrefetchRequest {
+    path: PathBuf,
+    cc: eframe::egui::Context,
+    params: ImageLoadParams,
+    generation: u64,
+}
+
+struct PrefetchEntry {
+    loaded: Loaded,
+    params: ImageLoadParams,
+    bytes: usize,
+}
+
+/// 悬停预加载器：鼠标进入图片卡片时立即在后台解码全屏纹理，
+/// 结果放入有界 LRU 缓存；双击打开时可直接取走，无需等待解码。
+pub struct ImagePrefetcher {
+    tx: Sender<PrefetchRequest>,
+    rx: Receiver<PrefetchEvent>,
+    /// 清空/失效时递增；旧代的后台结果直接丢弃
+    generation: Arc<AtomicU64>,
+    /// LRU 顺序（最近使用的在尾部）
+    order: VecDeque<PathBuf>,
+    cache: HashMap<PathBuf, PrefetchEntry>,
+    cache_bytes: usize,
+    failed: HashSet<PathBuf>,
+}
+
+impl ImagePrefetcher {
+    pub fn new() -> Self {
+        let (tx, req_rx): (Sender<PrefetchRequest>, Receiver<PrefetchRequest>) = mpsc::channel();
+        let (ev_tx, rx): (Sender<PrefetchEvent>, Receiver<PrefetchEvent>) = mpsc::channel();
+        let generation = Arc::new(AtomicU64::new(0));
+        let worker_generation = Arc::clone(&generation);
+        thread::spawn(move || {
+            let mut next = req_rx.recv();
+            while let Ok(mut req) = next {
+                // 鼠标快速扫过卡片时只保留最新请求，跳过已经离开的图片
+                while let Ok(newer) = req_rx.try_recv() {
+                    req = newer;
+                }
+                if req.generation != worker_generation.load(Ordering::Relaxed) {
+                    next = req_rx.recv();
+                    continue;
+                }
+                let cc = req.cc.clone();
+                let result = load_image(&req.path, req.cc, req.params);
+                // 解码期间若缓存被清空（切换目录/文件被修改），丢弃过期结果
+                if req.generation != worker_generation.load(Ordering::Relaxed) {
+                    next = req_rx.recv();
+                    continue;
+                }
+                let event = match result {
+                    Ok((texture, width, height, orig_width, orig_height, exif, has_alpha)) => {
+                        PrefetchEvent::Done {
+                            generation: req.generation,
+                            params: req.params,
+                            loaded: Loaded {
+                                path: req.path,
+                                texture,
+                                width,
+                                height,
+                                orig_width,
+                                orig_height,
+                                exif,
+                                has_alpha,
+                            },
+                        }
+                    }
+                    Err(_) => PrefetchEvent::Err {
+                        generation: req.generation,
+                        path: req.path,
+                    },
+                };
+                if ev_tx.send(event).is_err() {
+                    break;
+                }
+                // 后台线程完成后唤醒 UI，让下一帧取走预加载结果
+                cc.request_repaint();
+                next = req_rx.recv();
+            }
+        });
+        Self {
+            tx,
+            rx,
+            generation,
+            order: VecDeque::new(),
+            cache: HashMap::new(),
+            cache_bytes: 0,
+            failed: HashSet::new(),
+        }
+    }
+
+    /// 请求预加载某路径（当前参数下已缓存/已失败则跳过）
+    pub fn request(&self, path: PathBuf, cc: eframe::egui::Context, params: ImageLoadParams) {
+        if self.contains(&path, params) {
+            return;
+        }
+        let _ = self.tx.send(PrefetchRequest {
+            path,
+            cc,
+            params,
+            generation: self.generation.load(Ordering::Relaxed),
+        });
+    }
+
+    /// 当前参数下是否已有可用的预加载结果（或已确认失败）
+    pub fn contains(&self, path: &Path, params: ImageLoadParams) -> bool {
+        self.cache
+            .get(path)
+            .is_some_and(|entry| entry.params == params)
+            || self.failed.contains(path)
+    }
+
+    /// 取走匹配当前参数的预加载结果（并移出缓存，交给主视图使用）
+    pub fn take(&mut self, path: &Path, params: ImageLoadParams) -> Option<Loaded> {
+        let matches = self
+            .cache
+            .get(path)
+            .is_some_and(|entry| entry.params == params);
+        if !matches {
+            return None;
+        }
+        let entry = self.cache.remove(path)?;
+        self.order.retain(|p| p != path);
+        self.cache_bytes = self.cache_bytes.saturating_sub(entry.bytes);
+        Some(entry.loaded)
+    }
+
+    /// 轮询后台预加载结果并写入 LRU 缓存
+    pub fn poll(&mut self, params: ImageLoadParams, current_loaded: Option<&Path>) {
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                PrefetchEvent::Done {
+                    generation,
+                    params: event_params,
+                    loaded,
+                } => {
+                    if generation != self.generation.load(Ordering::Relaxed)
+                        || event_params != params
+                        || current_loaded == Some(loaded.path.as_path())
+                    {
+                        continue;
+                    }
+                    self.failed.remove(&loaded.path);
+                    self.insert(loaded, event_params);
+                }
+                PrefetchEvent::Err { generation, path } => {
+                    if generation == self.generation.load(Ordering::Relaxed) {
+                        self.failed.insert(path);
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert(&mut self, loaded: Loaded, params: ImageLoadParams) {
+        let path = loaded.path.clone();
+        if let Some(old) = self.cache.remove(&path) {
+            self.order.retain(|p| p != &path);
+            self.cache_bytes = self.cache_bytes.saturating_sub(old.bytes);
+        }
+        let bytes = loaded.width as usize * loaded.height as usize * 4;
+        self.cache_bytes += bytes;
+        self.order.push_back(path.clone());
+        self.cache.insert(
+            path,
+            PrefetchEntry {
+                loaded,
+                params,
+                bytes,
+            },
+        );
+        // 超出条目数或字节预算时淘汰最久未用的条目；至少保留最新一张
+        while self.cache.len() > PREFETCH_CACHE_MAX_ENTRIES
+            || (self.cache_bytes > PREFETCH_CACHE_MAX_BYTES && self.cache.len() > 1)
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(entry) = self.cache.remove(&oldest) {
+                self.cache_bytes = self.cache_bytes.saturating_sub(entry.bytes);
+            }
+        }
+    }
+
+    /// 清空缓存并让进行中的旧预加载结果失效
+    pub fn clear(&mut self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.order.clear();
+        self.cache.clear();
+        self.failed.clear();
+        self.cache_bytes = 0;
+    }
+
+    /// 路径对应的文件发生变化后调用：整体清空，避免旧图/旧参数被复用
+    pub fn invalidate(&mut self, _path: &Path) {
+        self.clear();
+    }
+}
+
 /// 把 RGBA 原始字节（未预乘）零拷贝转成 egui ColorImage。
 /// 全不透明（JPEG/大多数 BMP）时完全不改数据；含半透明像素时就地做预乘。
 /// 同时返回是否含有非不透明像素（用于透明图棋盘格背景）。
@@ -269,5 +489,32 @@ fn extract_exif(path: &Path) -> Option<ExifInfo> {
         None
     } else {
         Some(ExifInfo { entries })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn prefetcher_caches_and_takes_result() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test_images/test_1.png");
+        let ctx = eframe::egui::Context::default();
+        let params = ImageLoadParams::default();
+        let mut prefetcher = ImagePrefetcher::new();
+        prefetcher.request(path.clone(), ctx, params);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            prefetcher.poll(params, None);
+            if let Some(loaded) = prefetcher.take(&path, params) {
+                assert_eq!(loaded.path, path);
+                assert!(loaded.width > 0 && loaded.height > 0);
+                assert!(!prefetcher.contains(&path, params));
+                break;
+            }
+            assert!(Instant::now() < deadline, "prefetch timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
