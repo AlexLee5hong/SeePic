@@ -11,13 +11,13 @@ Current version: **0.4.0**.
 - **qimgv-style Preferences** (`P`) — six tabs (General, Appearance, Scaling & zoom, Controls, Advanced, About) with a draft-based **OK / Apply / Cancel** footer. Every option is persisted; old `config.json` files keep working and missing fields fall back to defaults.
 - **Multi-language UI** — 简体中文, English, Deutsch, Русский. Follow the system language or pin one in Preferences; the whole interface (panels, help, sidebar, preferences, status messages) updates immediately on Apply, with English as fallback.
 - **Two views** — a responsive thumbnail wall (default) and a single-image view. `Enter` toggles between them, `Esc` returns to the wall.
-- **Windows Explorer-style directory tree** in the left sidebar (`[`): fixed drive roots, expand/collapse arrows, hierarchy guide lines, current folder highlighted and auto-revealed, plus Quick Access shortcuts. Subfolders are loaded lazily.
+- **Windows Explorer-style directory tree** in the left sidebar (`[`): fixed drive roots, expand/collapse arrows, hierarchy guide lines, current folder highlighted and auto-revealed, plus Quick Access shortcuts. Subfolders are loaded lazily; drag a file or folder onto a sidebar folder to move it.
 - **Folder navigation & sorting** — choose what happens at the first/last image (stop, loop in the current folder, or jump to the next/previous folder that contains images). A **Sort** menu in the top-right corner sorts by name, date modified, type, size, date created, extension, attributes, dimensions, or duration, with ascending/descending order, nine grouping modes, and folders before/after files; subfolders appear as cards on the thumbnail wall.
 - **Fast decoding** — JPEGs are decoded at reduced resolution with zune-jpeg's scaled IDCT, so a 6000×4000 photo is only decoded at the size you actually see.
 - **Smart thumbnails (qimgv-style)** — a background worker pool generates thumbnails in parallel with visible items first, scroll-direction aware ordering and delayed off-screen preloading; thumbnails are saved to a disk cache (PNG with source mtime/size validation) so reopening a folder loads them directly instead of regenerating, and the in-memory texture cache is LRU-bounded.
 - **Scaling & zoom quality** — nearest-neighbor / bilinear / bicubic / Lanczos3 resampling, smooth upscaling, mipmaps for smooth downscaling, and relative or absolute zoom steps.
 - **Thumbnail wall** — crop thumbnails to fill; adjustable wall thumbnail size (90–320 px); configurable thumbnail texture cache (32–1024 entries).
-- **Windows drag & drop** — drag image or subfolder cards from the thumbnail wall into Explorer or any other Windows app (copy, move, or link); drop files or folders from Explorer onto the window to open them.
+- **Drag & drop** — drag image or subfolder cards onto a folder card or a sidebar folder (also works with the current image in single-image view) to move them inside the app, with a floating preview and target highlighting; drag out of the window into Explorer or any other Windows app (copy, move, or link); drop files or folders from Explorer onto the window to open them. Moving never overwrites existing items, works across drives (copy then delete), and can be cancelled with `Esc`.
 - **Appearance** — dark or light theme, custom accent color, 80–150% interface scale, and a checkerboard background behind transparent images.
 - **EXIF panel** (`I`) and original resolution in the status bar.
 - **Quick copy / move** (`C` / `M`) into any of nine configurable destination folders (with a folder picker in Preferences), selected with `1`–`9`.
@@ -73,7 +73,7 @@ The defaults below can be remapped in **Preferences → Controls** (next/previou
 | `Backspace` | Go to parent directory |
 | `[` | Show / hide the directory tree |
 | Click a thumbnail | Open that image |
-| Drag a thumbnail | Drag the file/folder out to Explorer or another app; drop files or folders onto the window to open |
+| Drag a thumbnail | Drop onto a folder card or sidebar folder to move it (single-image view supports dragging the current image too); drag out of the window to Explorer or another app; drop files or folders onto the window to open |
 
 ### Display
 
@@ -203,6 +203,7 @@ src/loader.rs     Background decoding thread and texture sampling options
 src/decode.rs     Scaled JPEG decode, EXIF orientation, scaling filters
 src/thumbs.rs     Thumbnail worker pool, scheduling, disk cache and LRU texture cache
 src/sidebar.rs    Localized directory tree
+src/file_ops.rs   In-app file/folder move, conflict checks and cross-drive fallback
 src/config.rs     JSON config persistence, defaults, clamping and migration
 assets/           Embedded font subset and Iris Frame icon (seepic.ico / .png / .svg / .rc)
 test_images/      Six sample PNG images
@@ -226,7 +227,7 @@ The gains come from scaled JPEG decoding, EXIF orientation applied directly to R
 cargo test
 ```
 
-Forty-seven unit tests cover extension scanning, sorting by name/time/size/type/extension/dimensions/duration, grouping, folder ordering, sibling-folder lookup, decode scale selection and dimensions, alpha handling, EXIF orientation, sidebar roots, config defaults/migration/clamping, language detection/placeholders, and shortcut parsing/validation/conflict cleanup.
+Fifty-five unit tests cover extension scanning, sorting by name/time/size/type/extension/dimensions/duration, grouping, folder ordering, sibling-folder lookup, decode scale selection and dimensions, alpha handling, EXIF orientation, sidebar roots, config defaults/migration/clamping, language detection/placeholders, file/folder moves and conflict handling, and shortcut parsing/validation/conflict cleanup.
 
 ## License
 

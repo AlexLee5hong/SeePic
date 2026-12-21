@@ -50,6 +50,13 @@ enum EditMode {
     Crop,
 }
 
+/// 应用内拖拽状态：把文件/文件夹拖到图片墙子文件夹卡片或侧边栏目录以移动
+#[derive(Clone, Debug)]
+struct InternalDrag {
+    path: PathBuf,
+    is_dir: bool,
+}
+
 /// 排序菜单当前展开的子菜单
 #[derive(PartialEq, Clone, Copy, Debug)]
 enum SortSubmenu {
@@ -192,6 +199,10 @@ pub struct App {
     drag_out_ended: Option<std::time::Instant>,
     /// 本帧图片墙请求拖出的路径（在帧末执行 OLE 拖拽，避免打断界面布局）
     pending_drag_out: Option<PathBuf>,
+    /// 应用内拖拽状态（拖到子文件夹或侧边栏目录以移动文件/文件夹）
+    internal_drag: Option<InternalDrag>,
+    /// 当前鼠标悬停的有效放置目标目录
+    drag_drop_target: Option<PathBuf>,
 }
 
 impl App {
@@ -284,6 +295,8 @@ impl App {
             sort_button_rect: Rect::NOTHING,
             drag_out_ended: None,
             pending_drag_out: None,
+            internal_drag: None,
+            drag_drop_target: None,
         };
         app.last_title = app.window_title();
         app
@@ -472,6 +485,8 @@ impl App {
 
     /// 打开目录（默认进入图片墙视图）
     fn open_directory(&mut self, dir: PathBuf) {
+        self.internal_drag = None;
+        self.drag_drop_target = None;
         self.gallery = Gallery::with_settings(dir, self.config.sort_settings());
         self.slideshow = false;
         self.slideshow_timer = 0.0;
@@ -925,6 +940,117 @@ impl App {
         }
     }
 
+    /// 应用内拖拽：根据鼠标状态更新/结束拖拽。
+    /// - 在窗口内按住：保持拖拽并显示抓取光标；
+    /// - 移出窗口：交给 Windows 原生拖拽（可继续拖到资源管理器等应用）；
+    /// - 在窗口内松开：悬停在有效目录上则移动，否则取消。
+    fn update_internal_drag(&mut self, ctx: &Context) {
+        let Some(drag) = self.internal_drag.as_ref() else {
+            self.drag_drop_target = None;
+            return;
+        };
+        let drag_path = drag.path.clone();
+        let drag_is_dir = drag.is_dir;
+        let (pointer, primary_down) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
+        if primary_down {
+            let inside = pointer.is_some_and(|p| ctx.screen_rect().contains(p));
+            if !inside {
+                // 光标离开窗口：转为系统 OLE 拖出
+                self.internal_drag = None;
+                self.drag_drop_target = None;
+                self.pending_drag_out = Some(drag_path);
+                return;
+            }
+            let icon = if self.drag_drop_target.is_some() {
+                CursorIcon::Grabbing
+            } else {
+                CursorIcon::Grab
+            };
+            ctx.set_cursor_icon(icon);
+            ctx.request_repaint();
+        } else {
+            // 左键松开：在有效目标上移动，否则取消
+            let target = self.drag_drop_target.take();
+            self.internal_drag = None;
+            if let Some(dest_dir) = target {
+                if crate::file_ops::is_valid_drop_target(&drag_path, drag_is_dir, &dest_dir) {
+                    self.move_path_to_dir(&drag_path, &dest_dir, ctx);
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    /// 把文件/文件夹移动到目标目录并刷新界面（应用内拖拽释放后调用）。
+    fn move_path_to_dir(&mut self, source: &Path, dest_dir: &Path, ctx: &Context) {
+        match crate::file_ops::move_path_into(source, dest_dir) {
+            Ok(dest_path) => {
+                let dest = dest_path.display().to_string();
+                self.set_status_args(K::StatusMoved, &[("path", &dest)]);
+                self.thumbs.invalidate(source);
+                self.thumbs.invalidate(&dest_path);
+                self.prefetcher.invalidate(source);
+                self.prefetcher.invalidate(&dest_path);
+                if self
+                    .hovered_prefetch
+                    .as_ref()
+                    .is_some_and(|(p, _)| p == source)
+                {
+                    self.hovered_prefetch = None;
+                }
+                if let Some(parent) = source.parent() {
+                    self.sidebar_state.invalidate_dir(parent);
+                }
+                self.sidebar_state.invalidate_dir(dest_dir);
+                let moved_loaded = self
+                    .loaded
+                    .as_ref()
+                    .is_some_and(|l| l.path == source);
+                if moved_loaded {
+                    self.loaded = None;
+                    self.loading = false;
+                    self.load_error = false;
+                }
+                self.gallery.rescan();
+                if self.view == View::Gallery {
+                    let current = self.gallery.current().cloned();
+                    let loaded_same = self
+                        .loaded
+                        .as_ref()
+                        .is_some_and(|l| Some(&l.path) == current.as_ref());
+                    if moved_loaded || !loaded_same {
+                        self.load_current(ctx);
+                    }
+                } else {
+                    self.wall_scroll_pending = true;
+                }
+                ctx.request_repaint();
+            }
+            Err(err) => {
+                match err {
+                    crate::file_ops::MoveError::AlreadyExists => {
+                        let name = source
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| source.display().to_string());
+                        self.set_status_args(K::StatusMoveExists, &[("name", &name)]);
+                    }
+                    crate::file_ops::MoveError::IntoItself => {
+                        self.set_status(K::StatusMoveIntoSelf)
+                    }
+                    crate::file_ops::MoveError::DestinationMissing => {
+                        self.set_status(K::StatusDestMissing)
+                    }
+                    crate::file_ops::MoveError::SameDirectory => {}
+                    crate::file_ops::MoveError::Io(e) => {
+                        self.set_status_err(K::StatusMoveFailed, &e)
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
+    }
+
     /// 打开所在目录
     fn open_containing_dir(&mut self) {
         if let Some(dir) = self
@@ -1034,17 +1160,30 @@ impl App {
         self.set_status_args(K::StatusDropUnsupported, &[("name", &name)]);
     }
 
-    /// 完成一次从图片墙拖出：重置鼠标状态；若文件被目标应用移走则刷新当前目录
-    fn finish_drag_out(&mut self, ctx: &Context, outcome: crate::dragdrop::DragOutcome) {
+    /// 完成一次拖出：重置鼠标状态；若文件被目标应用移走则刷新当前目录
+    fn finish_drag_out(&mut self, ctx: &Context, path: &Path, outcome: crate::dragdrop::DragOutcome) {
         self.drag_out_ended = Some(std::time::Instant::now());
         // 拖拽期间鼠标松开事件可能被 OLE 模态循环吞掉，重置避免卡片保持“拖动中”
         ctx.input_mut(|i| {
             i.pointer = PointerState::default();
         });
         if outcome.moved {
+            self.thumbs.invalidate(path);
+            self.prefetcher.invalidate(path);
+            if let Some(parent) = path.parent() {
+                self.sidebar_state.invalidate_dir(parent);
+            }
+            if self.loaded.as_ref().is_some_and(|l| l.path == path) {
+                self.loaded = None;
+                self.loading = false;
+                self.load_error = false;
+            }
             self.gallery.rescan();
             self.wall_scroll_pending = true;
             self.thumbs.clear_failed();
+            if self.view == View::Gallery {
+                self.load_current(ctx);
+            }
         }
         ctx.request_repaint();
     }
@@ -1107,6 +1246,15 @@ impl App {
 
     /// 处理键盘事件
     fn handle_key_events(&mut self, ctx: &Context) {
+        // 应用内拖拽进行中：忽略其它快捷键，Esc 取消拖拽
+        if self.internal_drag.is_some() {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.internal_drag = None;
+                self.drag_drop_target = None;
+                ctx.request_repaint();
+            }
+            return;
+        }
         // 1. 删除确认框：只响应 Enter（确认）/ Esc（取消）
         if let Some((permanent, path)) = self.confirm_delete.clone() {
             let (enter, esc) = ctx.input(|i| {
@@ -1540,7 +1688,30 @@ impl App {
     // ────────────────────────────────────────────── 渲染 ──────────────────────────────────────────────
 
     /// 渲染图片
-    fn render_image(&self, ui: &mut Ui) {
+    fn render_image(&mut self, ui: &mut Ui) {
+        // 单图视图：按住左键拖动当前图片，可拖到侧边栏目录移动；移出窗口则交给系统拖放
+        if self.edit_mode == EditMode::None && !self.fullscreen && self.loaded.is_some() {
+            // 只覆盖顶部信息栏下方的图片区域，避免拦截排序/设置按钮的点击
+            let drag_rect = ui.available_rect_before_wrap();
+            let resp = ui.interact(
+                drag_rect,
+                Id::new("single_image_drag"),
+                Sense::click_and_drag(),
+            );
+            if resp.drag_started_by(PointerButton::Primary) {
+                let path = self.loaded.as_ref().map(|l| l.path.clone());
+                if let Some(path) = path {
+                    self.internal_drag = Some(InternalDrag {
+                        path,
+                        is_dir: false,
+                    });
+                    self.drag_drop_target = None;
+                }
+            }
+            if resp.is_pointer_button_down_on() || resp.dragged_by(PointerButton::Primary) {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            }
+        }
         if let Some(loaded) = &self.loaded {
             let Some(img_rect) = self.image_rect() else {
                 return;
@@ -2289,7 +2460,13 @@ impl App {
         let mut double_clicked = false;
         let mut hovered_index: Option<usize> = None;
         let mut folder_clicked: Option<PathBuf> = None;
-        let mut drag_out: Option<PathBuf> = None;
+        let mut drag_started: Option<(PathBuf, bool)> = None;
+        let mut drop_target: Option<PathBuf> = None;
+        let drag_source: Option<(PathBuf, bool)> = self
+            .internal_drag
+            .as_ref()
+            .map(|d| (d.path.clone(), d.is_dir));
+        let drag_pointer = cc.input(|i| i.pointer.latest_pos());
         let mut visible_idx: Vec<usize> = Vec::new();
         let mut preload_idx: Vec<usize> = Vec::new();
         let now = cc.input(|i| i.time);
@@ -2363,6 +2540,19 @@ impl App {
                             if let Some(di) = entry.image_index {
                                 visible_idx.push(di);
                             }
+                            let is_drop_target = entry.is_dir
+                                && drag_source.as_ref().is_some_and(|(src, src_is_dir)| {
+                                    drag_pointer.is_some_and(|p| {
+                                        clip.contains(p) && card_rect.contains(p)
+                                    }) && crate::file_ops::is_valid_drop_target(
+                                        src,
+                                        *src_is_dir,
+                                        &entry.path,
+                                    )
+                                });
+                            if is_drop_target {
+                                drop_target = Some(entry.path.clone());
+                            }
 
                             let resp = ui.interact(
                                 card_rect,
@@ -2372,15 +2562,15 @@ impl App {
                             if !entry.is_dir && resp.hovered() {
                                 hovered_index = entry.image_index;
                             }
-                            // 仅在按住左键（准备/开始拖拽）时显示十字拖拽光标；
-                            // 平时保持默认光标，按住拖动即把文件拖到资源管理器等 Windows 应用
+                            // 仅在按住左键（准备/开始拖拽）时显示抓取光标；
+                            // 平时保持默认光标，按住拖动可在程序内移动或拖到资源管理器等应用
                             if resp.is_pointer_button_down_on()
                                 || resp.dragged_by(PointerButton::Primary)
                             {
                                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
                             }
                             if resp.drag_started_by(PointerButton::Primary) {
-                                drag_out = Some(entry.path.clone());
+                                drag_started = Some((entry.path.clone(), entry.is_dir));
                             }
 
                             let painter = ui.painter();
@@ -2427,8 +2617,22 @@ impl App {
                                 );
                             }
 
-                            // 选中/悬停边框
-                            if selected {
+                            // 选中/悬停/放置目标边框
+                            if is_drop_target {
+                                // 半透明强调色覆盖 + 加粗边框，提示松开即移动到此文件夹
+                                let tint = Color32::from_rgba_unmultiplied(
+                                    pal.accent.r(),
+                                    pal.accent.g(),
+                                    pal.accent.b(),
+                                    60,
+                                );
+                                painter.rect_filled(img_box, 6.0, tint);
+                                painter.rect_stroke(
+                                    img_box,
+                                    6.0,
+                                    Stroke::new(2.5_f32, pal.accent),
+                                );
+                            } else if selected {
                                 painter.rect_stroke(
                                     img_box,
                                     6.0,
@@ -2455,7 +2659,7 @@ impl App {
                                 Align2::CENTER_CENTER,
                                 shown,
                                 FontId::proportional(12.0),
-                                if selected || resp.hovered() {
+                                if selected || resp.hovered() || is_drop_target {
                                     pal.text
                                 } else {
                                     pal.muted
@@ -2485,9 +2689,13 @@ impl App {
         }
         let scroll_off = scroll_out.state.offset;
         self.track_wall_scroll(scroll_off, now);
-        // 卡片拖出在帧末统一执行（OLE 拖拽是阻塞式模态循环）
-        if let Some(path) = drag_out {
-            self.pending_drag_out = Some(path);
+        // 拖拽刚在卡片上开始：进入应用内拖拽（移出窗口时再转成系统 OLE 拖出）
+        if let Some((path, is_dir)) = drag_started {
+            self.internal_drag = Some(InternalDrag { path, is_dir });
+            self.drag_drop_target = None;
+        }
+        if drop_target.is_some() {
+            self.drag_drop_target = drop_target;
         }
 
         // 点击子文件夹：直接进入该目录
@@ -2540,6 +2748,147 @@ impl App {
             hovered_index.and_then(|i| self.gallery.at(i).cloned())
         };
         self.update_hover_prefetch(hover_path, cc);
+    }
+
+    /// 绘制应用内拖拽时跟随光标的半透明卡片（预览 + 文件名 + 目标提示）
+    fn render_internal_drag_ghost(&mut self, ctx: &Context) {
+        let Some(drag) = self.internal_drag.as_ref() else {
+            return;
+        };
+        let Some(pointer) = ctx.input(|i| i.pointer.latest_pos()) else {
+            return;
+        };
+        let drag_path = drag.path.clone();
+        let is_dir = drag.is_dir;
+        let pal = self.pal;
+        let lang = self.lang;
+        let screen = ctx.screen_rect();
+        let name = drag_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| drag_path.display().to_string());
+        let shown_name = truncate_name(&name, 36);
+        let target_text = self.drag_drop_target.as_ref().map(|dir| {
+            let target_name = dir
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| dir.display().to_string());
+            lang.tr_args(K::DragMoveTo, &[("name", &target_name)])
+        });
+        // 预览缩略图：当前单图纹理，或图片墙已缓存的缩略图
+        let preview: Option<(TextureId, Vec2)> = if is_dir {
+            None
+        } else if let Some(loaded) = self.loaded.as_ref().filter(|l| l.path == drag_path) {
+            Some((
+                loaded.texture.id(),
+                vec2(loaded.width as f32, loaded.height as f32),
+            ))
+        } else {
+            let px = thumb_pixel_size(
+                self.config.wall_cell.clamp(90.0, 320.0),
+                ctx.pixels_per_point(),
+            );
+            self.thumbs
+                .get_mut(&drag_path, px)
+                .map(|t| (t.id(), t.size_vec2()))
+        };
+
+        // 跟随光标并限制在窗口内
+        let mut ghost_pos = pointer + vec2(18.0, 18.0);
+        ghost_pos.x = ghost_pos.x.min(screen.max.x - 240.0).max(screen.min.x + 4.0);
+        ghost_pos.y = ghost_pos.y.min(screen.max.y - 64.0).max(screen.min.y + 4.0);
+
+        Area::new(Id::new("internal_drag_ghost"))
+            .order(Order::Tooltip)
+            .fixed_pos(ghost_pos)
+            .interactable(false)
+            .show(ctx, |ui| {
+                Frame::none()
+                    .fill(pal.window)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if target_text.is_some() {
+                            pal.accent
+                        } else {
+                            pal.stroke
+                        },
+                    ))
+                    .rounding(Rounding::same(8.0))
+                    .shadow(Shadow {
+                        offset: vec2(0.0, 4.0),
+                        blur: 14.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(90),
+                    })
+                    .inner_margin(Margin::symmetric(10.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (preview_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                            let painter = ui.painter();
+                            painter.rect_filled(preview_rect, 4.0, pal.card);
+                            if let Some((tex_id, tex_size)) = preview {
+                                if tex_size.x > 0.0 && tex_size.y > 0.0 {
+                                    let s = (preview_rect.width() / tex_size.x)
+                                        .min(preview_rect.height() / tex_size.y);
+                                    let dst = Rect::from_center_size(
+                                        preview_rect.center(),
+                                        tex_size * s,
+                                    );
+                                    let uv = Rect::from_min_max(
+                                        pos2(0.0, 0.0),
+                                        pos2(1.0, 1.0),
+                                    );
+                                    painter.with_clip_rect(preview_rect).image(
+                                        tex_id,
+                                        dst,
+                                        uv,
+                                        Color32::WHITE,
+                                    );
+                                }
+                            } else if is_dir {
+                                paint_folder_tile(painter, preview_rect, &pal);
+                            } else {
+                                // 没有可用缩略图时画一个通用图片图标
+                                let icon = preview_rect.shrink(9.0);
+                                painter.rect_stroke(
+                                    icon,
+                                    3.0,
+                                    Stroke::new(1.5_f32, pal.muted),
+                                );
+                                painter.circle_filled(
+                                    icon.left_top() + vec2(6.0, 6.0),
+                                    2.0,
+                                    pal.muted,
+                                );
+                                let ridge = vec![
+                                    pos2(icon.left() + 2.0, icon.bottom() - 2.0),
+                                    pos2(icon.center().x - 2.0, icon.center().y + 1.0),
+                                    pos2(icon.center().x + 2.0, icon.center().y + 4.0),
+                                    pos2(icon.right() - 2.0, icon.center().y - 1.0),
+                                ];
+                                painter.add(Shape::line(
+                                    ridge,
+                                    Stroke::new(1.5_f32, pal.muted),
+                                ));
+                            }
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(shown_name)
+                                        .color(pal.text)
+                                        .size(13.0)
+                                        .strong(),
+                                );
+                                if let Some(target) = &target_text {
+                                    ui.label(
+                                        RichText::new(target).color(pal.accent).size(11.5),
+                                    );
+                                }
+                            });
+                        });
+                    });
+            });
     }
 
     /// 从资源管理器拖入文件悬停在窗口上时，显示整窗“松开打开”提示
@@ -2833,6 +3182,8 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         // 缓存屏幕尺寸
         self.cached_screen_size = ctx.screen_rect().size();
+        // 每帧由侧边栏 / 图片墙重新计算当前拖拽放置目标
+        self.drag_drop_target = None;
 
         // 处理从资源管理器拖入窗口的文件/目录
         self.handle_dropped_files(ctx);
@@ -2903,12 +3254,20 @@ impl eframe::App for App {
         if self.show_sidebar && !self.fullscreen {
             let quick_dirs = self.config.quick_access_dirs();
             let mut result = crate::sidebar::SidebarResult::default();
+            let drag_info: Option<(PathBuf, bool)> = self
+                .internal_drag
+                .as_ref()
+                .map(|d| (d.path.clone(), d.is_dir));
+            let dragging = self.internal_drag.is_some();
             SidePanel::left("dir_tree")
                 .resizable(true)
                 .default_width(240.0)
                 .frame(Frame::none().fill(pal.sidebar))
                 .show(ctx, |ui| {
                     let current = self.gallery.dir.clone();
+                    let drag = drag_info
+                        .as_ref()
+                        .map(|(p, is_dir)| (p.as_path(), *is_dir));
                     result = crate::sidebar::render(
                         ui,
                         &mut self.sidebar_state,
@@ -2916,15 +3275,21 @@ impl eframe::App for App {
                         &quick_dirs,
                         self.lang,
                         &pal,
+                        drag,
                     );
                 });
-            if let Some(dir) = result.add_quick {
-                if self.config.add_quick_access(&dir) {
-                    self.config.save();
+            if !dragging {
+                if let Some(dir) = result.add_quick {
+                    if self.config.add_quick_access(&dir) {
+                        self.config.save();
+                    }
+                }
+                if let Some(dir) = result.open {
+                    self.open_directory(dir);
                 }
             }
-            if let Some(dir) = result.open {
-                self.open_directory(dir);
+            if let Some(dir) = result.drop_target {
+                self.drag_drop_target = Some(dir);
             }
         }
 
@@ -2962,6 +3327,9 @@ impl eframe::App for App {
                     }
                 }
             });
+
+        // 应用内拖拽：在窗口内松开则移动，移出窗口则转为系统原生拖出
+        self.update_internal_drag(ctx);
 
         // 全屏时隐藏顶部信息栏及其按钮；退出全屏后由顶部信息栏重新绘制
         if self.fullscreen {
@@ -3127,13 +3495,16 @@ impl eframe::App for App {
             }
         }
 
+        // 拖拽中的半透明跟随卡片
+        self.render_internal_drag_ghost(ctx);
+
         // 从资源管理器拖入文件悬停时的整窗提示（画在最上层）
         self.render_drop_overlay(ctx);
 
-        // 图片墙卡片拖出：在帧末执行 OLE 拖拽（阻塞到松开鼠标），随后重置鼠标状态
+        // 拖出窗口：在帧末执行 OLE 拖拽（阻塞到松开鼠标），随后重置鼠标状态
         if let Some(path) = self.pending_drag_out.take() {
             let outcome = crate::dragdrop::drag_paths(std::slice::from_ref(&path));
-            self.finish_drag_out(ctx, outcome);
+            self.finish_drag_out(ctx, &path, outcome);
         }
 
         // 同步原生窗口标题（设置变更/图片切换时才发送）

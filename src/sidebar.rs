@@ -61,6 +61,13 @@ impl SidebarState {
         self.roots.clone()
     }
 
+    /// 目录内容变化后（拖拽移动文件/文件夹进出）丢弃该目录的缓存，下次展开时重新扫描。
+    pub fn invalidate_dir(&mut self, dir: &Path) {
+        let key = path_key(dir);
+        self.loaded.remove(&key);
+        self.has_children.remove(&key);
+    }
+
     fn ensure_loaded(&mut self, dir: &Path) {
         let key = path_key(dir);
         if !self.loaded.contains_key(&key) {
@@ -184,6 +191,8 @@ pub struct SidebarResult {
     pub open: Option<PathBuf>,
     /// 点击悬停加号 → 把该目录加入快速访问
     pub add_quick: Option<PathBuf>,
+    /// 应用内拖拽时，鼠标悬停且可作为放置目标的目录
+    pub drop_target: Option<PathBuf>,
 }
 
 /// 顶部「快速访问」：主目录 / 桌面 / 下载 / 图片 + 用户手动添加的目录。
@@ -225,6 +234,8 @@ fn section_title(ui: &mut Ui, text: &str, pal: &Palette) {
 }
 
 /// 渲染左侧目录树：快速访问 + 此电脑（完整层级树）。
+/// `drag` 为正在拖拽的项目（路径, 是否为文件夹），用于高亮可放置目标并抑制点击。
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     ui: &mut Ui,
     state: &mut SidebarState,
@@ -232,6 +243,7 @@ pub fn render(
     extra_quick: &[PathBuf],
     lang: Lang,
     pal: &Palette,
+    drag: Option<(&Path, bool)>,
 ) -> SidebarResult {
     state.reveal(current);
     let mut result = SidebarResult::default();
@@ -239,7 +251,7 @@ pub fn render(
     let quick_items = quick_access(lang, extra_quick);
     section_title(ui, lang.tr(K::SidebarQuickAccess), pal);
     for (label, path) in &quick_items {
-        render_quick_row(ui, label, path, current, &mut result, pal);
+        render_quick_row(ui, label, path, current, drag, &mut result, pal);
     }
     // 树节点悬停时：若目录已在快速访问中则不显示加号
     let quick_paths: Vec<PathBuf> = quick_items.iter().map(|(_, p)| p.clone()).collect();
@@ -271,6 +283,7 @@ pub fn render(
                     0,
                     current,
                     &quick_paths,
+                    drag,
                     &mut result,
                     lang,
                     pal,
@@ -288,24 +301,37 @@ fn render_quick_row(
     label: &str,
     path: &Path,
     current: &Path,
+    drag: Option<(&Path, bool)>,
     result: &mut SidebarResult,
     pal: &Palette,
 ) {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
     let selected = same_path(path, current);
-    paint_row_bg(ui, rect, response.hovered(), selected, pal);
+    let drop_target = is_drop_target(ui, rect, path, drag);
+    let row_hovered = response.hovered();
+    paint_row_bg(ui, rect, row_hovered, selected, pal);
+    if drop_target {
+        paint_drop_highlight(ui, rect, pal);
+        result.drop_target = Some(path.to_path_buf());
+    }
 
     let x = rect.min.x + 12.0;
-    draw_folder_icon(ui.painter(), pos2(x + 6.0, rect.center().y), false, selected, pal);
+    draw_folder_icon(
+        ui.painter(),
+        pos2(x + 6.0, rect.center().y),
+        drop_target,
+        selected,
+        pal,
+    );
     ui.painter().text(
         pos2(x + 22.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(13.0),
-        text_color(selected, response.hovered(), pal),
+        text_color(selected, row_hovered, pal),
     );
 
-    if response.clicked() {
+    if drag.is_none() && response.clicked() {
         result.open = Some(path.to_path_buf());
     }
 }
@@ -319,6 +345,7 @@ fn render_node(
     depth: u32,
     current: &Path,
     quick_paths: &[PathBuf],
+    drag: Option<(&Path, bool)>,
     result: &mut SidebarResult,
     lang: Lang,
     pal: &Palette,
@@ -330,6 +357,7 @@ fn render_node(
         depth,
         current,
         quick_paths,
+        drag,
         result,
         lang,
         pal,
@@ -343,6 +371,7 @@ fn render_node(
                 depth + 1,
                 current,
                 quick_paths,
+                drag,
                 result,
                 lang,
                 pal,
@@ -360,6 +389,7 @@ fn render_tree_row(
     depth: u32,
     current: &Path,
     quick_paths: &[PathBuf],
+    drag: Option<(&Path, bool)>,
     result: &mut SidebarResult,
     lang: Lang,
     pal: &Palette,
@@ -378,6 +408,7 @@ fn render_tree_row(
     let in_quick = quick_paths.iter().any(|q| same_path(q, dir));
 
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+    let drop_target = is_drop_target(ui, rect, dir, drag);
 
     // 悬停时在行尾显示「+」按钮；已在快速访问中的目录不显示
     let plus_rect = Rect::from_center_size(
@@ -401,6 +432,10 @@ fn render_tree_row(
             .as_ref()
             .map_or(false, |r| r.hovered() || r.clicked());
     paint_row_bg(ui, rect, row_hovered, selected, pal);
+    if drop_target {
+        paint_drop_highlight(ui, rect, pal);
+        result.drop_target = Some(dir.to_path_buf());
+    }
 
     // 层级引导线（类似 Windows 树的竖向连线）
     let line_x0 = rect.min.x + 4.0;
@@ -428,7 +463,7 @@ fn render_tree_row(
     draw_folder_icon(
         ui.painter(),
         pos2(base_x + 26.0, rect.center().y),
-        is_expanded && has_children,
+        drop_target || (is_expanded && has_children),
         selected,
         pal,
     );
@@ -467,12 +502,13 @@ fn render_tree_row(
         }
     }
 
-    let plus_clicked = plus_response
-        .as_ref()
-        .map_or(false, |r| r.clicked());
+    let plus_clicked = drag.is_none()
+        && plus_response
+            .as_ref()
+            .map_or(false, |r| r.clicked());
     if plus_clicked {
         result.add_quick = Some(dir.to_path_buf());
-    } else if response.clicked() {
+    } else if drag.is_none() && response.clicked() {
         let pos = response.interact_pointer_pos().unwrap_or_default();
         if arrow_rect.contains(pos) && has_children {
             let entry = state.expanded.entry(key.clone()).or_insert(false);
@@ -535,6 +571,28 @@ fn draw_triangle(painter: &Painter, center: Pos2, expanded: bool, color: Color32
         ]
     };
     painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+}
+
+fn is_drop_target(
+    ui: &Ui,
+    rect: Rect,
+    path: &Path,
+    drag: Option<(&Path, bool)>,
+) -> bool {
+    let Some((source, source_is_dir)) = drag else {
+        return false;
+    };
+    let hovered = ui
+        .ctx()
+        .input(|i| i.pointer.latest_pos().is_some_and(|p| rect.contains(p)));
+    hovered && crate::file_ops::is_valid_drop_target(source, source_is_dir, path)
+}
+
+fn paint_drop_highlight(ui: &Ui, rect: Rect, pal: &Palette) {
+    let r = rect.shrink(1.0);
+    ui.painter().rect_filled(r, 2.0, pal.accent_soft);
+    ui.painter()
+        .rect_stroke(r, 2.0, Stroke::new(1.5_f32, pal.accent));
 }
 
 fn paint_row_bg(ui: &Ui, rect: Rect, hovered: bool, selected: bool, pal: &Palette) {
