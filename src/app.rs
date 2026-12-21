@@ -67,6 +67,9 @@ enum SortMenuAction {
     Folder(FolderOrder),
 }
 
+/// 自动检查当前目录变动的间隔（秒）
+const DIR_WATCH_INTERVAL_SECS: f64 = 1.0;
+
 const SORT_FIELDS: [SortField; 9] = [
     SortField::Name,
     SortField::Modified,
@@ -170,6 +173,8 @@ pub struct App {
     thumb_wants: Vec<ThumbWant>,
     /// 启动时是否已完成首帧初始化加载
     startup_done: bool,
+    /// 下次自动检查当前目录变动的时间（egui 时间，秒）
+    dir_watch_at: f64,
 
     // 首选项窗口
     settings_ui: SettingsUi,
@@ -270,6 +275,7 @@ impl App {
             wall_preload_at: f64::INFINITY,
             thumb_wants: Vec::new(),
             startup_done: false,
+            dir_watch_at: 0.0,
             settings_ui: SettingsUi::default(),
             confirm_delete: None,
             last_title: String::new(),
@@ -497,6 +503,46 @@ impl App {
         self.hovered_prefetch = None;
     }
 
+    /// 检查当前目录是否有外部增删改；有变化时自动刷新图片墙与单图视图。
+    fn poll_directory_changes(&mut self, cc: &Context) {
+        let Some(changed) = self.gallery.rescan_if_changed() else {
+            return;
+        };
+        for path in &changed {
+            self.thumbs.invalidate(path);
+        }
+        self.prefetcher.clear();
+        self.hovered_prefetch = None;
+        if self
+            .loaded
+            .as_ref()
+            .is_some_and(|l| changed.iter().any(|p| p == &l.path))
+        {
+            self.loaded = None;
+        }
+        if self.view == View::Gallery {
+            let current = self.gallery.current().cloned();
+            let needs_reload = match current {
+                None => self.loaded.is_some() || self.loading || self.load_error,
+                Some(path) => {
+                    let current_changed = changed.iter().any(|p| p == &path);
+                    match &self.loaded {
+                        Some(loaded) => loaded.path != path || current_changed,
+                        None if current_changed => true,
+                        None if self.loading => {
+                            self.loader.wanted() != Some(path.as_path())
+                        }
+                        None => true,
+                    }
+                }
+            };
+            if needs_reload {
+                self.load_current(cc);
+            }
+        }
+        cc.request_repaint();
+    }
+
     /// 切换到同级的另一个目录（保持当前视图和幻灯片状态）
     fn replace_directory(&mut self, dir: PathBuf, select_last: bool, cc: &Context) {
         let mut gallery = Gallery::with_settings(dir, self.config.sort_settings());
@@ -612,6 +658,7 @@ impl App {
                     Ok(()) => {
                         self.thumbs.invalidate(&path);
                         self.prefetcher.invalidate(&path);
+                        self.gallery.rescan();
                         let deg_text = deg.to_string();
                         self.set_status_args(K::StatusRotated, &[("deg", &deg_text)]);
                         self.load_current(cc);
@@ -665,6 +712,7 @@ impl App {
                         Ok(()) => {
                             self.thumbs.invalidate(&path);
                             self.prefetcher.invalidate(&path);
+                            self.gallery.rescan();
                             let ws = w.to_string();
                             let hs = h.to_string();
                             self.set_status_args(K::StatusResized, &[("w", &ws), ("h", &hs)]);
@@ -683,6 +731,7 @@ impl App {
                         Ok(()) => {
                             self.thumbs.invalidate(&path);
                             self.prefetcher.invalidate(&path);
+                            self.gallery.rescan();
                             self.set_status(K::StatusCropped);
                             self.load_current(cc);
                         }
@@ -783,6 +832,7 @@ impl App {
                 Ok(()) => {
                     self.thumbs.invalidate(&path);
                     self.prefetcher.invalidate(&path);
+                    self.gallery.rescan();
                     self.set_status(K::StatusSaved);
                     self.load_current(cc);
                 }
@@ -2322,8 +2372,11 @@ impl App {
                             if !entry.is_dir && resp.hovered() {
                                 hovered_index = entry.image_index;
                             }
-                            // 悬停显示可抓取光标；按住拖动即把文件拖到资源管理器等 Windows 应用
-                            if resp.hovered() {
+                            // 仅在按住左键（准备/开始拖拽）时显示十字拖拽光标；
+                            // 平时保持默认光标，按住拖动即把文件拖到资源管理器等 Windows 应用
+                            if resp.is_pointer_button_down_on()
+                                || resp.dragged_by(PointerButton::Primary)
+                            {
                                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
                             }
                             if resp.drag_started_by(PointerButton::Primary) {
@@ -2792,6 +2845,13 @@ impl eframe::App for App {
         // 执行待处理动作
         self.run_pending(ctx);
 
+        // 定期检查当前目录的图片变动，自动刷新图片墙/单图视图
+        let watch_now = ctx.input(|i| i.time);
+        if watch_now >= self.dir_watch_at {
+            self.dir_watch_at = watch_now + DIR_WATCH_INTERVAL_SECS;
+            self.poll_directory_changes(ctx);
+        }
+
         // 轮询加载结果
         self.poll_loader(ctx);
         // 轮询悬停预加载结果；若当前正在加载的图片刚好预加载完成，直接采用
@@ -3090,6 +3150,9 @@ impl eframe::App for App {
         if self.slideshow || self.status_timer > 0.0 || self.loading || self.thumbs.has_inflight() {
             ctx.request_repaint();
         }
+        // 安排下一次目录变动检查
+        let watch_wait = (self.dir_watch_at - watch_now).max(0.0);
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(watch_wait));
     }
 }
 

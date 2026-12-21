@@ -206,6 +206,35 @@ fn scan_dir_raw(dir: &Path) -> ScannedDir {
     scanned
 }
 
+/// 判断两个目录项的“身份”是否相同（忽略按需探测的图片尺寸/时长）。
+fn same_entry_identity(a: &FileMeta, b: &FileMeta) -> bool {
+    a.is_dir == b.is_dir
+        && a.size == b.size
+        && a.modified == b.modified
+        && a.created == b.created
+        && a.attributes == b.attributes
+}
+
+/// 对比旧元数据与新扫描结果，返回新增、修改或删除涉及的路径。
+fn changed_paths(
+    old: &HashMap<PathBuf, FileMeta>,
+    new: &HashMap<PathBuf, FileMeta>,
+) -> Vec<PathBuf> {
+    let mut changed = Vec::new();
+    for (path, new_meta) in new {
+        match old.get(path) {
+            Some(old_meta) if same_entry_identity(old_meta, new_meta) => {}
+            _ => changed.push(path.clone()),
+        }
+    }
+    for path in old.keys() {
+        if !new.contains_key(path) {
+            changed.push(path.clone());
+        }
+    }
+    changed
+}
+
 fn extension_lower(path: &Path) -> String {
     path.extension()
         .and_then(|e| e.to_str())
@@ -894,9 +923,25 @@ impl Gallery {
 
     /// 从文件列表重建，保持当前文件
     pub fn rescan(&mut self) {
+        let scanned = scan_dir_raw(&self.dir);
+        self.apply_scanned(scanned);
+    }
+
+    /// 检查当前目录是否有外部增删改（图片或子文件夹）。
+    /// 有变化时重扫并保持当前图片，返回新增/修改/删除涉及的路径；无变化返回 None。
+    pub fn rescan_if_changed(&mut self) -> Option<Vec<PathBuf>> {
+        let scanned = scan_dir_raw(&self.dir);
+        let changed = changed_paths(&self.meta, &scanned.meta);
+        if changed.is_empty() {
+            return None;
+        }
+        self.apply_scanned(scanned);
+        Some(changed)
+    }
+
+    fn apply_scanned(&mut self, scanned: ScannedDir) {
         let cur = self.current().cloned();
         let shuffled = self.shuffle_order.take().is_some();
-        let scanned = scan_dir_raw(&self.dir);
         self.files = scanned.files;
         self.folders = scanned.folders;
         self.meta = scanned.meta;
@@ -1092,6 +1137,36 @@ mod tests {
         assert_eq!(order, vec![0, 1, 2, 3]);
         gallery.toggle_shuffle();
         assert_eq!(gallery.current().cloned(), current);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rescan_if_changed_detects_add_modify_and_remove() {
+        let dir = temp_dir("watch");
+        std::fs::write(dir.join("a.png"), b"x").unwrap();
+        let mut gallery = Gallery::new(dir.clone());
+        assert!(gallery.rescan_if_changed().is_none());
+
+        // 新增图片：返回新路径，图片列表更新
+        let added = dir.join("b.png");
+        std::fs::write(&added, b"x").unwrap();
+        let changed = gallery.rescan_if_changed().expect("should detect added file");
+        assert_eq!(changed, vec![added.clone()]);
+        assert_eq!(names(&gallery.files), vec!["a.png", "b.png"]);
+
+        // 修改文件内容/大小：返回被修改的路径
+        std::fs::write(dir.join("a.png"), b"changed-content").unwrap();
+        let changed = gallery.rescan_if_changed().expect("should detect modified file");
+        assert_eq!(changed, vec![dir.join("a.png")]);
+
+        // 删除当前图片：返回被删除路径，当前索引仍有效
+        gallery.index = 1;
+        std::fs::remove_file(&added).unwrap();
+        let changed = gallery.rescan_if_changed().expect("should detect removed file");
+        assert_eq!(changed, vec![added]);
+        assert_eq!(names(&gallery.files), vec!["a.png"]);
+        assert_eq!(gallery.index, 0);
+        assert!(gallery.rescan_if_changed().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

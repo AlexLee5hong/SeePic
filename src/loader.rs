@@ -149,6 +149,11 @@ impl ImageLoader {
         self.last_failed
     }
 
+    /// 当前正在加载/最近请求的路径
+    pub fn wanted(&self) -> Option<&Path> {
+        self.wanted.as_deref()
+    }
+
     /// 轮询结果；仅当结果路径等于最新请求路径时返回
     pub fn poll(&mut self) -> Option<Loaded> {
         loop {
