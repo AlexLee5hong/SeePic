@@ -1467,33 +1467,82 @@ impl App {
         ))
     }
 
-    /// 渲染底部状态栏
-    fn render_status_bar(&self, ui: &mut Ui) {
-        let n = self.gallery.len().to_string();
-        let dir = self.gallery.dir.display().to_string();
-        let wall_text = self
-            .lang
-            .tr_args(K::StatusWallShort, &[("dir", &dir), ("n", &n)]);
-        let text = if let Some(msg) = &self.status_message {
+    /// 顶部信息栏文本：优先显示临时状态消息，其次按当前视图显示目录或图片信息
+    fn status_bar_text(&self) -> String {
+        if let Some(msg) = &self.status_message {
             msg.clone()
         } else if self.view == View::Wall {
-            wall_text
+            let n = self.gallery.len().to_string();
+            let dir = self.gallery.dir.display().to_string();
+            self.lang
+                .tr_args(K::StatusWallShort, &[("dir", &dir), ("n", &n)])
         } else if self.loading && self.loaded.is_none() {
             self.lang.tr(K::Loading).to_string()
         } else {
             self.image_info_line().unwrap_or_default()
-        };
+        }
+    }
+
+    /// 渲染顶部信息栏：左侧显示状态/图片信息，右侧嵌入排序与设置按钮
+    fn render_top_bar(&mut self, ui: &mut Ui) {
+        let pal = self.pal;
+        let is_wall = self.view == View::Wall;
+        let show_status = self.config.show_status_bar;
+        let status_text = self.status_bar_text();
+        let dir_name = self
+            .gallery
+            .dir
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| self.gallery.dir.to_string_lossy().to_string());
 
         ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            ui.add(
-                Label::new(
-                    RichText::new(text)
-                        .color(self.pal.muted)
-                        .size(12.0),
-                )
-                .truncate(),
-            );
+            ui.add_space(6.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(4.0);
+                self.draw_sort_button(ui);
+                ui.add_space(2.0);
+                self.draw_settings_button(ui);
+                ui.add_space(8.0);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let max_w = ui.available_width().max(0.0);
+                    if show_status && (!status_text.is_empty() || is_wall) {
+                        ui.allocate_ui_with_layout(
+                            vec2(max_w, 26.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(max_w);
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(&status_text)
+                                            .color(pal.muted)
+                                            .size(12.0),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                    } else if is_wall {
+                        // 关闭状态栏时保留原有的目录标题
+                        ui.allocate_ui_with_layout(
+                            vec2(max_w, 26.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(max_w);
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(format!("📁 {dir_name}"))
+                                            .strong()
+                                            .size(16.0)
+                                            .color(pal.text),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                    }
+                });
+            });
         });
     }
 
@@ -2016,49 +2065,6 @@ impl App {
             });
             return;
         }
-
-        // 顶部标题行：左侧目录名与提示，右侧嵌入排序图标
-        let dir_name = self
-            .gallery
-            .dir
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| self.gallery.dir.to_string_lossy().to_string());
-        let n = self.gallery.len();
-        let n_text = n.to_string();
-        let toggle_key = shortcuts::action_binding(&self.config, Action::ToggleView).display();
-        let sidebar_key = shortcuts::action_binding(&self.config, Action::Sidebar).display();
-        let hint = lang.tr_args(
-            K::WallHint,
-            &[
-                ("n", &n_text),
-                ("toggle", &toggle_key),
-                ("sidebar", &sidebar_key),
-            ],
-        );
-        ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!("📁 {dir_name}"))
-                    .strong()
-                    .size(16.0)
-                    .color(pal.text),
-            );
-            ui.add_space(8.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(4.0);
-                self.draw_sort_button(ui);
-                ui.add_space(2.0);
-                self.draw_settings_button(ui);
-                ui.add_space(2.0);
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(
-                        Label::new(RichText::new(&hint).small().color(pal.muted)).truncate(),
-                    );
-                });
-            });
-        });
-        ui.separator();
 
         #[derive(Clone)]
         enum WallSlot {
@@ -2722,22 +2728,15 @@ impl eframe::App for App {
             }
         }
 
-        // 底部状态栏必须先于中央面板布局，否则中央图片会被状态栏覆盖。
-        if !self.fullscreen {
-            if self.config.show_status_bar {
-                TopBottomPanel::bottom("status_bar")
-                    .exact_height(24.0)
-                    .frame(Frame::none().fill(pal.panel))
-                    .show(ctx, |ui| {
-                        self.render_status_bar(ui);
-                    });
-            }
-        }
-
         // 渲染主视图
         CentralPanel::default()
             .frame(Frame::none().fill(pal.bg))
             .show(ctx, |ui| {
+                // 顶部信息栏（全屏时隐藏，由全屏信息条代替）
+                if !self.fullscreen {
+                    self.render_top_bar(ui);
+                    ui.separator();
+                }
                 self.viewport_rect = ui.max_rect();
                 match self.view {
                     View::Gallery => {
@@ -2764,27 +2763,11 @@ impl eframe::App for App {
                 }
             });
 
-        // 右上角排序入口：图片墙嵌入标题行，单图视图以图标停靠在右上角
+        // 全屏时隐藏顶部信息栏及其按钮；退出全屏后由顶部信息栏重新绘制
         if self.fullscreen {
             self.sort_menu_open = false;
             self.sort_submenu = SortSubmenu::None;
             self.sort_button_rect = Rect::NOTHING;
-        } else if self.view == View::Gallery {
-            let anchor = pos2(
-                self.viewport_rect.right() - 8.0,
-                self.viewport_rect.top() + 8.0,
-            );
-            Area::new(Id::new("sort_button_area"))
-                .order(Order::Foreground)
-                .pivot(Align2::RIGHT_TOP)
-                .fixed_pos(anchor)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        self.draw_settings_button(ui);
-                        ui.add_space(2.0);
-                        self.draw_sort_button(ui);
-                    });
-                });
         }
 
         // 排序下拉菜单（在按钮之后绘制，保证显示在最上层）

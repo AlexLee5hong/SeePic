@@ -259,7 +259,7 @@ pub struct Config {
     pub window_title_info: bool,
     /// 全屏时显示信息条
     pub fullscreen_info_bar: bool,
-    /// 显示底部状态栏
+    /// 显示顶部状态栏
     pub show_status_bar: bool,
 
     // ── 外观 ──

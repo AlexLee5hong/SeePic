@@ -11,8 +11,6 @@ pub struct Palette {
     pub bg: Color32,
     /// 浮动窗口背景
     pub window: Color32,
-    /// 状态栏背景
-    pub panel: Color32,
     /// 左侧目录树背景
     pub sidebar: Color32,
     /// 设置页分组框背景
@@ -71,7 +69,6 @@ impl Palette {
                 light,
                 bg: Color32::from_gray(244),
                 window: Color32::from_gray(247),
-                panel: Color32::from_gray(232),
                 sidebar,
                 group: Color32::from_gray(252),
                 stroke: Color32::from_gray(203),
@@ -100,7 +97,6 @@ impl Palette {
                 light,
                 bg: Color32::from_gray(27),
                 window: Color32::from_gray(33),
-                panel: Color32::from_gray(30),
                 sidebar,
                 group: Color32::from_gray(40),
                 stroke: Color32::from_gray(64),

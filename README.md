@@ -24,7 +24,7 @@ Current version: **0.4.0**.
 - **Slideshow** (`0`, optional looping, configurable interval) and shuffle (`Ctrl+0`).
 - **File actions** — delete to the Recycle Bin or permanently (each can require confirmation), open file / containing folder, go to parent directory.
 - **Rebindable shortcuts** — 15 navigation, view, playback, panel, sidebar, and quick copy/move actions can be remapped under Controls with live key capture and conflict / reserved-key checks.
-- **Window & overlay tweaks** — image info in the native window title, semi-transparent fullscreen info bar, and a toggleable status bar.
+- **Window & overlay tweaks** — image info in the native window title, semi-transparent fullscreen info bar, and a toggleable top status bar.
 - **Self-contained UI** — dark/light custom-drawn chrome with a statically embedded GB2312 Chinese font subset that also covers the Cyrillic and Latin-Extended glyphs used by the bundled translations; no system font dependency at runtime.
 - **Iris Frame app icon** — the selected ink-and-amber eye badge (`01 瞳框`) is embedded in `seepic.exe` as a multi-size Windows icon (16–256 px) and set as the runtime window / taskbar icon.
 

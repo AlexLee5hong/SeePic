@@ -166,7 +166,6 @@ pub enum K {
     StatusDestUnset,
     StatusOpenDirFailed,
     StatusSettingsSaved,
-    WallHint,
     FileFilterImages,
 
     // ── 排序菜单 / 分组 ──
@@ -437,7 +436,6 @@ translations!(zh_cn {
     StatusDestUnset => "未配置目标目录",
     StatusOpenDirFailed => "打开目录失败: {err}",
     StatusSettingsSaved => "设置已保存",
-    WallHint => "{n} 张图片 · 单击选中 · 双击全屏 · Esc 退出全屏 · {toggle} 单图/图片墙切换 · {sidebar} 显示/隐藏目录树 · Ctrl+滚轮调整大小",
     FileFilterImages => "图片",
 
     SortButton => "排序",
@@ -688,7 +686,6 @@ translations!(en_us {
     StatusDestUnset => "No destination folder configured",
     StatusOpenDirFailed => "Could not open folder: {err}",
     StatusSettingsSaved => "Settings saved",
-    WallHint => "{n} images · Click to select · Double-click opens fullscreen · Esc exits fullscreen · {toggle} toggles view · {sidebar} toggles folder tree · Ctrl+wheel resizes thumbnails",
     FileFilterImages => "Images",
 
     SortButton => "Sort",
@@ -939,7 +936,6 @@ translations!(de_de {
     StatusDestUnset => "Kein Zielordner konfiguriert",
     StatusOpenDirFailed => "Ordner konnte nicht geöffnet werden: {err}",
     StatusSettingsSaved => "Einstellungen gespeichert",
-    WallHint => "{n} Bilder · Klicken zum Auswählen · Doppelklick öffnet Vollbild · Esc beendet Vollbild · {toggle} wechselt Ansicht · {sidebar} schaltet Ordnerbaum um · Strg+Mausrad ändert Größe",
     FileFilterImages => "Bilder",
 
     SortButton => "Sortieren",
@@ -1190,7 +1186,6 @@ translations!(ru_ru {
     StatusDestUnset => "Папка назначения не задана",
     StatusOpenDirFailed => "Не удалось открыть папку: {err}",
     StatusSettingsSaved => "Настройки сохранены",
-    WallHint => "Изображений: {n} · клик — выбрать · двойной клик — полный экран · Esc — выйти из полноэкранного режима · {toggle} — сменить вид · {sidebar} — дерево папок · Ctrl+колесо — размер миниатюр",
     FileFilterImages => "Изображения",
 
     SortButton => "Сортировка",
