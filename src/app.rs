@@ -1333,7 +1333,6 @@ impl App {
             if self.fullscreen {
                 self.fullscreen = false;
                 self.view = View::Wall;
-                self.wall_scroll_pending = true;
                 self.slideshow = false;
                 self.panel = Panel::None;
             } else {

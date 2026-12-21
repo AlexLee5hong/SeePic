@@ -38,6 +38,7 @@ fn main() {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1200.0, 760.0])
         .with_min_inner_size([640.0, 420.0])
+        .with_maximized(true)
         .with_title(&title);
 
     // 窗口与任务栏图标：优先使用嵌入的「瞳框」标识；PNG 损坏时保持默认图标。
