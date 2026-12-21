@@ -35,8 +35,9 @@ fn main() {
     let app = app::App::new(initial_path);
     let title = app.window_title();
 
+    // 默认最大化。注意不要再设置 with_inner_size：eframe 会在窗口创建后
+    // 按该尺寸再次请求调整大小，在 Windows 上会把已最大化的窗口还原。
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1200.0, 760.0])
         .with_min_inner_size([640.0, 420.0])
         .with_maximized(true)
         .with_title(&title);
