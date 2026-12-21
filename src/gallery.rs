@@ -1052,6 +1052,7 @@ impl Gallery {
     }
 
     /// 移除指定真实索引的文件（删除后调用）
+    #[allow(dead_code)]
     pub fn remove_file(&mut self, real: usize) {
         if real < self.files.len() {
             self.files.remove(real);

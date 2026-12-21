@@ -1,4 +1,4 @@
-use crate::i18n::{K, Lang};
+use crate::i18n::{Lang, K};
 use crate::theme::Palette;
 use egui::*;
 use std::collections::HashMap;
@@ -191,18 +191,21 @@ pub struct SidebarResult {
     pub open: Option<PathBuf>,
     /// 点击悬停加号 → 把该目录加入快速访问
     pub add_quick: Option<PathBuf>,
+    /// 点击悬停叉号 → 把该目录移出快速访问
+    pub remove_quick: Option<PathBuf>,
     /// 应用内拖拽时，鼠标悬停且可作为放置目标的目录
     pub drop_target: Option<PathBuf>,
 }
 
 /// 顶部「快速访问」：主目录 / 桌面 / 下载 / 图片 + 用户手动添加的目录。
-fn quick_access(lang: Lang, extra: &[PathBuf]) -> Vec<(String, PathBuf)> {
-    let mut out: Vec<(String, PathBuf)> = Vec::new();
+/// 第三项表示该条目是否可由用户移除（内置目录不可移除）。
+fn quick_access(lang: Lang, extra: &[PathBuf]) -> Vec<(String, PathBuf, bool)> {
+    let mut out: Vec<(String, PathBuf, bool)> = Vec::new();
     if let Some(dirs) = directories::UserDirs::new() {
         let mut add = |label: &str, p: Option<&Path>| {
             if let Some(p) = p {
-                if p.is_dir() && !out.iter().any(|(_, q)| q == p) {
-                    out.push((label.to_string(), p.to_path_buf()));
+                if p.is_dir() && !out.iter().any(|(_, q, _)| q == p) {
+                    out.push((label.to_string(), p.to_path_buf(), false));
                 }
             }
         };
@@ -212,8 +215,8 @@ fn quick_access(lang: Lang, extra: &[PathBuf]) -> Vec<(String, PathBuf)> {
         add(lang.tr(K::SidebarPictures), dirs.picture_dir());
     }
     for p in extra {
-        if p.is_dir() && !out.iter().any(|(_, q)| same_path(q, p)) {
-            out.push((display_name(p, lang), p.clone()));
+        if p.is_dir() && !out.iter().any(|(_, q, _)| same_path(q, p)) {
+            out.push((display_name(p, lang), p.clone(), true));
         }
     }
     out
@@ -223,18 +226,13 @@ fn section_title(ui: &mut Ui, text: &str, pal: &Palette) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.add_space(10.0);
-        ui.label(
-            RichText::new(text)
-                .small()
-                .strong()
-                .color(pal.muted),
-        );
+        ui.label(RichText::new(text).small().strong().color(pal.muted));
     });
     ui.add_space(2.0);
 }
 
 /// 渲染左侧目录树：快速访问 + 此电脑（完整层级树）。
-/// `drag` 为正在拖拽的项目（路径, 是否为文件夹），用于高亮可放置目标并抑制点击。
+/// `drag` 为正在拖拽的项目列表，用于高亮可放置目标并抑制点击。
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     ui: &mut Ui,
@@ -243,18 +241,28 @@ pub fn render(
     extra_quick: &[PathBuf],
     lang: Lang,
     pal: &Palette,
-    drag: Option<(&Path, bool)>,
+    drag: Option<&[crate::file_ops::MoveItem]>,
 ) -> SidebarResult {
     state.reveal(current);
     let mut result = SidebarResult::default();
 
     let quick_items = quick_access(lang, extra_quick);
     section_title(ui, lang.tr(K::SidebarQuickAccess), pal);
-    for (label, path) in &quick_items {
-        render_quick_row(ui, label, path, current, drag, &mut result, pal);
+    for (label, path, removable) in &quick_items {
+        render_quick_row(
+            ui,
+            label,
+            path,
+            *removable,
+            current,
+            lang,
+            drag,
+            &mut result,
+            pal,
+        );
     }
     // 树节点悬停时：若目录已在快速访问中则不显示加号
-    let quick_paths: Vec<PathBuf> = quick_items.iter().map(|(_, p)| p.clone()).collect();
+    let quick_paths: Vec<PathBuf> = quick_items.iter().map(|(_, p, _)| p.clone()).collect();
 
     section_title(ui, lang.tr(K::SidebarThisPc), pal);
     ui.separator();
@@ -296,19 +304,42 @@ pub fn render(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_quick_row(
     ui: &mut Ui,
     label: &str,
     path: &Path,
+    removable: bool,
     current: &Path,
-    drag: Option<(&Path, bool)>,
+    lang: Lang,
+    drag: Option<&[crate::file_ops::MoveItem]>,
     result: &mut SidebarResult,
     pal: &Palette,
 ) {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
     let selected = same_path(path, current);
     let drop_target = is_drop_target(ui, rect, path, drag);
-    let row_hovered = response.hovered();
+
+    // 用户手动添加的条目悬停时在行尾显示「×」移除按钮
+    let remove_rect =
+        Rect::from_center_size(pos2(rect.max.x - 15.0, rect.center().y), vec2(16.0, 16.0));
+    let remove_response = if removable {
+        Some(
+            ui.interact(
+                remove_rect,
+                ui.id().with(("sidebar_quick_remove", path)),
+                Sense::click(),
+            )
+            .on_hover_text(lang.tr(K::SidebarRemoveQuickAccess)),
+        )
+    } else {
+        None
+    };
+    let remove_hovered = remove_response
+        .as_ref()
+        .is_some_and(|r| r.hovered() || r.clicked());
+    let row_hovered = response.hovered() || remove_hovered;
     paint_row_bg(ui, rect, row_hovered, selected, pal);
     if drop_target {
         paint_drop_highlight(ui, rect, pal);
@@ -323,15 +354,43 @@ fn render_quick_row(
         selected,
         pal,
     );
-    ui.painter().text(
-        pos2(x + 22.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(13.0),
-        text_color(selected, row_hovered, pal),
-    );
+    let text_pos = pos2(x + 22.0, rect.center().y);
+    if removable {
+        // 右侧预留移除按钮位置，避免长目录名覆盖按钮
+        let text_clip = Rect::from_min_max(
+            pos2(rect.min.x, rect.min.y),
+            pos2(rect.max.x - 26.0, rect.max.y),
+        );
+        ui.painter().with_clip_rect(text_clip).text(
+            text_pos,
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(13.0),
+            text_color(selected, row_hovered, pal),
+        );
+    } else {
+        ui.painter().text(
+            text_pos,
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(13.0),
+            text_color(selected, row_hovered, pal),
+        );
+    }
 
-    if drag.is_none() && response.clicked() {
+    if removable && row_hovered {
+        draw_remove_button(
+            ui,
+            remove_rect,
+            remove_response.as_ref().is_some_and(|r| r.hovered()),
+            pal,
+        );
+    }
+
+    let remove_clicked = drag.is_none() && remove_response.as_ref().is_some_and(|r| r.clicked());
+    if remove_clicked {
+        result.remove_quick = Some(path.to_path_buf());
+    } else if drag.is_none() && response.clicked() {
         result.open = Some(path.to_path_buf());
     }
 }
@@ -345,7 +404,7 @@ fn render_node(
     depth: u32,
     current: &Path,
     quick_paths: &[PathBuf],
-    drag: Option<(&Path, bool)>,
+    drag: Option<&[crate::file_ops::MoveItem]>,
     result: &mut SidebarResult,
     lang: Lang,
     pal: &Palette,
@@ -389,7 +448,7 @@ fn render_tree_row(
     depth: u32,
     current: &Path,
     quick_paths: &[PathBuf],
-    drag: Option<(&Path, bool)>,
+    drag: Option<&[crate::file_ops::MoveItem]>,
     result: &mut SidebarResult,
     lang: Lang,
     pal: &Palette,
@@ -407,14 +466,13 @@ fn render_tree_row(
     let selected = same_path(dir, current);
     let in_quick = quick_paths.iter().any(|q| same_path(q, dir));
 
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
     let drop_target = is_drop_target(ui, rect, dir, drag);
 
     // 悬停时在行尾显示「+」按钮；已在快速访问中的目录不显示
-    let plus_rect = Rect::from_center_size(
-        pos2(rect.max.x - 15.0, rect.center().y),
-        vec2(16.0, 16.0),
-    );
+    let plus_rect =
+        Rect::from_center_size(pos2(rect.max.x - 15.0, rect.center().y), vec2(16.0, 16.0));
     let plus_response = if in_quick {
         None
     } else {
@@ -452,12 +510,7 @@ fn render_tree_row(
     // 展开 / 收起三角：用矢量绘制，避免嵌入字体缺少该字形而显示成方框
     let arrow_rect = Rect::from_min_size(pos2(base_x, rect.center().y - 7.0), vec2(14.0, 14.0));
     if has_children {
-        draw_triangle(
-            ui.painter(),
-            arrow_rect.center(),
-            is_expanded,
-            pal.muted,
-        );
+        draw_triangle(ui.painter(), arrow_rect.center(), is_expanded, pal.muted);
     }
 
     draw_folder_icon(
@@ -494,18 +547,13 @@ fn render_tree_row(
             draw_plus_button(
                 ui,
                 plus_rect,
-                plus_response
-                    .as_ref()
-                    .map_or(false, |r| r.hovered()),
+                plus_response.as_ref().map_or(false, |r| r.hovered()),
                 pal,
             );
         }
     }
 
-    let plus_clicked = drag.is_none()
-        && plus_response
-            .as_ref()
-            .map_or(false, |r| r.clicked());
+    let plus_clicked = drag.is_none() && plus_response.as_ref().map_or(false, |r| r.clicked());
     if plus_clicked {
         result.add_quick = Some(dir.to_path_buf());
     } else if drag.is_none() && response.clicked() {
@@ -529,6 +577,37 @@ fn render_tree_row(
     (children, is_expanded)
 }
 
+/// 手绘「×」移除按钮（圆形底 + 交叉线），避免字体缺字形。
+fn draw_remove_button(ui: &Ui, rect: Rect, hovered: bool, pal: &Palette) {
+    let center = rect.center();
+    let bg = if hovered {
+        pal.error
+    } else {
+        pal.error.gamma_multiply(0.82)
+    };
+    let painter = ui.painter();
+    painter.circle_filled(center, 6.5, bg);
+    let arm = 2.8;
+    let stroke = Stroke::new(1.6_f32, pal.accent_text);
+    painter.line_segment(
+        [
+            pos2(center.x - arm, center.y - arm),
+            pos2(center.x + arm, center.y + arm),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x + arm, center.y - arm),
+            pos2(center.x - arm, center.y + arm),
+        ],
+        stroke,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+}
+
 /// 手绘「+」按钮（圆形底 + 两条线），避免字体缺字形。
 fn draw_plus_button(ui: &Ui, rect: Rect, hovered: bool, pal: &Palette) {
     let center = rect.center();
@@ -542,11 +621,17 @@ fn draw_plus_button(ui: &Ui, rect: Rect, hovered: bool, pal: &Palette) {
     let arm = 3.2;
     let stroke = Stroke::new(1.6_f32, pal.accent_text);
     painter.line_segment(
-        [pos2(center.x - arm, center.y), pos2(center.x + arm, center.y)],
+        [
+            pos2(center.x - arm, center.y),
+            pos2(center.x + arm, center.y),
+        ],
         stroke,
     );
     painter.line_segment(
-        [pos2(center.x, center.y - arm), pos2(center.x, center.y + arm)],
+        [
+            pos2(center.x, center.y - arm),
+            pos2(center.x, center.y + arm),
+        ],
         stroke,
     );
     if hovered {
@@ -577,15 +662,19 @@ fn is_drop_target(
     ui: &Ui,
     rect: Rect,
     path: &Path,
-    drag: Option<(&Path, bool)>,
+    drag: Option<&[crate::file_ops::MoveItem]>,
 ) -> bool {
-    let Some((source, source_is_dir)) = drag else {
+    let Some(items) = drag else {
         return false;
     };
-    let hovered = ui
-        .ctx()
-        .input(|i| i.pointer.latest_pos().is_some_and(|p| rect.contains(p)));
-    hovered && crate::file_ops::is_valid_drop_target(source, source_is_dir, path)
+    let hovered = ui.ctx().input(|i| {
+        i.pointer.latest_pos().is_some_and(|p| {
+            // 目录树在 ScrollArea 中滚动后，滚出视口的行仍保留在视口上方/下方的坐标，
+            // 必须同时限制在当前 Ui 的裁剪区域内，否则会误命中快速访问等其它区域的指针。
+            ui.clip_rect().contains(p) && rect.contains(p)
+        })
+    });
+    hovered && crate::file_ops::can_drop_any(items, path)
 }
 
 fn paint_drop_highlight(ui: &Ui, rect: Rect, pal: &Palette) {
@@ -611,13 +700,7 @@ fn text_color(_selected: bool, _hovered: bool, pal: &Palette) -> Color32 {
 }
 
 /// 手绘文件夹图标，避免 emoji 在不同平台样式不一致。
-fn draw_folder_icon(
-    painter: &Painter,
-    center: Pos2,
-    open: bool,
-    _selected: bool,
-    pal: &Palette,
-) {
+fn draw_folder_icon(painter: &Painter, center: Pos2, open: bool, _selected: bool, pal: &Palette) {
     let w = 13.0;
     let h = 10.0;
     let left = center.x - w / 2.0;
@@ -627,11 +710,7 @@ fn draw_folder_icon(
     let body = Rect::from_min_size(pos2(left, top + 2.5), vec2(w, h - 2.5));
     painter.rect_filled(tab, 1.0, fill);
     painter.rect_filled(body, 1.0, fill);
-    painter.rect_stroke(
-        body,
-        1.0_f32,
-        Stroke::new(0.6_f32, pal.folder_stroke),
-    );
+    painter.rect_stroke(body, 1.0_f32, Stroke::new(0.6_f32, pal.folder_stroke));
 }
 
 fn display_name(dir: &Path, lang: Lang) -> String {

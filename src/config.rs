@@ -439,9 +439,16 @@ impl Config {
         {
             return false;
         }
-        self.quick_access
-            .push(dir.to_string_lossy().into_owned());
+        self.quick_access.push(dir.to_string_lossy().into_owned());
         true
+    }
+
+    /// 从「快速访问」移除一个目录；不存在时返回 false
+    pub fn remove_quick_access(&mut self, dir: &std::path::Path) -> bool {
+        let before = self.quick_access.len();
+        self.quick_access
+            .retain(|s| expand_tilde(s).map(|p| p != dir).unwrap_or(true));
+        self.quick_access.len() != before
     }
 }
 
@@ -542,6 +549,10 @@ mod tests {
         let back: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(back.quick_access.len(), 1);
         assert!(back.quick_access_dirs().iter().any(|p| p == &dir));
+        let mut back = back;
+        assert!(back.remove_quick_access(&dir));
+        assert!(!back.remove_quick_access(&dir));
+        assert!(back.quick_access.is_empty());
     }
 
     #[test]

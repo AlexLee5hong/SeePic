@@ -26,7 +26,9 @@ pub enum MoveError {
 fn path_key(path: &Path) -> String {
     let sep = std::path::MAIN_SEPARATOR;
     let sep_str = sep.to_string();
-    let mut s = path.to_string_lossy().replace(['/', '\\'], sep_str.as_str());
+    let mut s = path
+        .to_string_lossy()
+        .replace(['/', '\\'], sep_str.as_str());
     // 保留根路径（"C:\"、"/"）末尾的分隔符
     let is_root = s == "/" || (s.len() == 3 && s.as_bytes()[1] == b':');
     while s.len() > 1 && s.ends_with(sep) && !is_root {
@@ -59,6 +61,13 @@ fn is_within(child: &Path, ancestor: &Path) -> bool {
     child.starts_with(&prefix)
 }
 
+/// 拖拽源中的一个待移动项目（文件或文件夹）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoveItem {
+    pub path: PathBuf,
+    pub is_dir: bool,
+}
+
 /// 判断 `dest_dir` 是否可以作为 `source` 的拖拽放置目标（不访问磁盘）。
 ///
 /// 无效情形：放到原目录（没有变化）、放到自身、把文件夹放进自己的子目录。
@@ -73,6 +82,43 @@ pub fn is_valid_drop_target(source: &Path, source_is_dir: bool, dest_dir: &Path)
         return false;
     }
     true
+}
+
+/// 一组拖拽项目中是否至少有一个可以移动到 `dest_dir`。
+/// 用于高亮放置目标：拖拽多个项目时，只要其中有可移动的项目就允许放下。
+pub fn can_drop_any(items: &[MoveItem], dest_dir: &Path) -> bool {
+    items
+        .iter()
+        .any(|item| is_valid_drop_target(&item.path, item.is_dir, dest_dir))
+}
+
+/// 批量移动的结果
+#[derive(Debug, Default)]
+pub struct MoveBatchOutcome {
+    /// 成功移动的项目：(源路径, 移动后的路径)
+    pub moved: Vec<(PathBuf, PathBuf)>,
+    /// 移动失败的项目与原因（同目录项目会被跳过，不计入失败）
+    pub failed: Vec<(PathBuf, MoveError)>,
+    /// 因已在目标目录而跳过的项目数
+    pub skipped: usize,
+}
+
+/// 批量移动项目到 `dest_dir`：逐个尝试，单个失败不影响其余项目。
+/// 已在目标目录、目标自身或其子目录等无效项目会被跳过而不报错。
+pub fn move_items_into(items: &[MoveItem], dest_dir: &Path) -> MoveBatchOutcome {
+    let mut outcome = MoveBatchOutcome::default();
+    for item in items {
+        if !is_valid_drop_target(&item.path, item.is_dir, dest_dir) {
+            outcome.skipped += 1;
+            continue;
+        }
+        match move_path_into(&item.path, dest_dir) {
+            Ok(dest) => outcome.moved.push((item.path.clone(), dest)),
+            Err(MoveError::SameDirectory) => outcome.skipped += 1,
+            Err(err) => outcome.failed.push((item.path.clone(), err)),
+        }
+    }
+    outcome
 }
 
 /// 把 `source`（文件或文件夹）移动到 `dest_dir`，返回移动后的完整路径。
@@ -90,7 +136,8 @@ pub fn move_path_into(source: &Path, dest_dir: &Path) -> Result<PathBuf, MoveErr
         return Err(MoveError::IntoItself);
     }
     // 符号链接 / 目录联接等别名路径也用真实路径再检查一次
-    if let (Ok(src_canon), Ok(dest_canon)) = (fs::canonicalize(source), fs::canonicalize(dest_dir)) {
+    if let (Ok(src_canon), Ok(dest_canon)) = (fs::canonicalize(source), fs::canonicalize(dest_dir))
+    {
         if src_canon
             .parent()
             .is_some_and(|p| paths_same(p, &dest_canon))
@@ -178,10 +225,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "seepic_file_ops_{tag}_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("seepic_file_ops_{tag}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -258,6 +303,106 @@ mod tests {
             move_path_into(&src, &missing),
             Err(MoveError::DestinationMissing)
         ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_items_moves_multiple_and_skips_conflicts() {
+        let root = temp_dir("batch");
+        let dest = root.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let a = root.join("a.png");
+        let b = root.join("b.png");
+        let c = root.join("c.png");
+        fs::write(&a, b"a").unwrap();
+        fs::write(&b, b"b").unwrap();
+        fs::write(&c, b"c").unwrap();
+        fs::write(dest.join("b.png"), b"existing").unwrap();
+
+        let items = vec![
+            MoveItem {
+                path: a.clone(),
+                is_dir: false,
+            },
+            MoveItem {
+                path: b.clone(),
+                is_dir: false,
+            },
+            MoveItem {
+                path: c.clone(),
+                is_dir: false,
+            },
+        ];
+        assert!(can_drop_any(&items, &dest));
+        let outcome = move_items_into(&items, &dest);
+        assert_eq!(outcome.moved.len(), 2);
+        assert_eq!(outcome.moved[0], (a.clone(), dest.join("a.png")));
+        assert_eq!(outcome.moved[1], (c.clone(), dest.join("c.png")));
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].0, b);
+        assert!(matches!(outcome.failed[0].1, MoveError::AlreadyExists));
+        assert!(!a.exists());
+        assert!(!c.exists());
+        assert!(b.exists());
+        // 已存在于目标目录的项被跳过，不算失败
+        let same_dir_items = vec![MoveItem {
+            path: dest.join("a.png"),
+            is_dir: false,
+        }];
+        assert!(!can_drop_any(&same_dir_items, &dest));
+        let outcome = move_items_into(&same_dir_items, &dest);
+        assert!(outcome.moved.is_empty());
+        assert!(outcome.failed.is_empty());
+        assert_eq!(outcome.skipped, 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn drop_target_accepts_selection_when_any_item_can_move() {
+        let root = temp_dir("batch_target");
+        let folder = root.join("folder");
+        let sub = folder.join("sub");
+        let file = root.join("x.png");
+        let dest = root.join("target");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(&file, b"x").unwrap();
+
+        // 只剩文件夹自身时不能放入其子目录
+        let only_self = vec![MoveItem {
+            path: folder.clone(),
+            is_dir: true,
+        }];
+        assert!(!can_drop_any(&only_self, &sub));
+        // 同时选中了可移动的文件时允许放下
+        let mixed = vec![
+            MoveItem {
+                path: folder.clone(),
+                is_dir: true,
+            },
+            MoveItem {
+                path: file.clone(),
+                is_dir: false,
+            },
+        ];
+        assert!(can_drop_any(&mixed, &sub));
+        assert!(can_drop_any(&mixed, &dest));
+        // 批量移动时跳过无法放入的项目（文件夹自身），其余项目照常移动
+        let outcome = move_items_into(&mixed, &sub);
+        assert_eq!(outcome.moved.len(), 1);
+        assert_eq!(outcome.moved[0].0, file);
+        assert_eq!(outcome.skipped, 1);
+        assert!(outcome.failed.is_empty());
+        assert!(folder.is_dir());
+        assert!(sub.join("x.png").is_file());
+        // 全部已在目标目录时不可放下
+        let in_dest = vec![MoveItem {
+            path: dest.join("x.png"),
+            is_dir: false,
+        }];
+        assert!(!can_drop_any(&in_dest, &dest));
 
         let _ = fs::remove_dir_all(&root);
     }

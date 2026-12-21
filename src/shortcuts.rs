@@ -299,7 +299,7 @@ pub fn is_reserved(b: &Binding) -> bool {
     // 固定 Ctrl 组合
     if b.ctrl {
         match b.key {
-            Key::O | Key::D | Key::L | Key::R | Key::S => return true,
+            Key::A | Key::O | Key::D | Key::L | Key::R | Key::S => return true,
             _ => {}
         }
     }
@@ -448,7 +448,7 @@ mod tests {
         // 重新绑定自己当前的键不算冲突
         assert_eq!(validate(&config, Action::Fullscreen, &f), Ok(()));
         // 固定命令占用的键
-        for reserved in ["1", "Tab", "Escape", "Delete", "Ctrl+S", "Ctrl+Shift+S", "X", "R", "F11"] {
+        for reserved in ["1", "Tab", "Escape", "Delete", "Ctrl+A", "Ctrl+S", "Ctrl+Shift+S", "X", "R", "F11"] {
             let b = Binding::parse(reserved).unwrap();
             assert_eq!(
                 validate(&config, Action::Next, &b),
