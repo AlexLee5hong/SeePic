@@ -12,7 +12,7 @@
 - **多语言界面** —— 简体中文、English、Deutsch、Русский。可跟随系统语言或手动指定；面板、帮助、侧边栏、首选项、状态消息等全部界面文案在点击「应用」后立即切换，无法识别的语言回退到英语。
 - **双视图** —— 自适应的图片墙（默认）与单图视图。`Enter` 在两者间切换，`Esc` 返回图片墙。
 - **Windows 资源管理器风格的左侧目录树**（`[` 显示/隐藏）：盘符根节点常驻、展开/收起箭头、层级引导线，当前目录高亮并自动定位，顶部含「快速访问」。子目录按需加载。
-- **文件夹导航与排序** —— 可选择到达首/尾图片时的行为（停在边界、在当前文件夹循环、跳到上一个/下一个含图片的文件夹），并按名称、修改时间或文件大小排序。
+- **文件夹导航与排序** —— 可选择到达首/尾图片时的行为（停在边界、在当前文件夹循环、跳到上一个/下一个含图片的文件夹）。右上角新增**排序**菜单：可按名称、修改日期、类型、大小、创建日期、扩展名、属性、图像尺寸、时长排序，支持递增/递减、9 种分组依据，以及子文件夹排在文件前面/后面；子文件夹以卡片形式显示在图片墙中。
 - **快速解码** —— JPEG 使用 zune-jpeg 的缩放解码（reduced IDCT），6000×4000 的照片只按实际显示尺寸解码。
 - **智能缩略图（qimgv 风格）** —— 后台线程池并行生成缩略图，可见项优先、按滚动方向排序、滚动停止后延迟预加载视口外区域；缩略图保存到硬盘缓存（PNG，内嵌源文件修改时间与大小用于校验），再次打开目录直接读取而无需重新生成；内存中的纹理缓存仍按 LRU 限制上限。
 - **缩放质量** —— 最近邻 / 双线性 / 双三次 / Lanczos3 重采样、平滑放大、mipmap 平滑缩小，以及相对或绝对缩放步长。
@@ -142,6 +142,8 @@ target\release\seepic.exe "C:\path\to\photos"
   "language": "",
   "nav_mode": "loop",
   "sort_mode": "name_asc",
+  "group_by": "none",
+  "folder_order": "first",
   "slideshow_loop": true,
   "panel_position": "bottom",
   "crop_thumbnails": false,
@@ -175,7 +177,9 @@ target\release\seepic.exe "C:\path\to\photos"
 - `show_panel` —— 是否显示缩略图面板。
 - `language` —— `""` 跟随系统语言，也可填 `zh-CN`、`en-US`、`de-DE`、`ru-RU`；无法识别的代码回退到系统语言。
 - `nav_mode` —— 到达首/尾图片时的行为：`stop`（不操作）、`loop`（当前文件夹循环）、`next_folder`（跳到相邻的含图片文件夹）。
-- `sort_mode` —— `name_asc`、`name_desc`、`newest`、`oldest`、`largest`、`smallest`。
+- `sort_mode` —— 排序字段与方向：`name_asc`、`name_desc`、`newest`、`oldest`、`largest`、`smallest`，以及 `type_asc` / `type_desc`、`created_asc` / `created_desc`、`extension_asc` / `extension_desc`、`attributes_asc` / `attributes_desc`、`dimensions_asc` / `dimensions_desc`、`duration_asc` / `duration_desc`。
+- `group_by` —— 图片墙分组依据：`none`（不分组）或与排序字段同名的 `name`、`modified`、`type`、`size`、`created`、`extension`、`attributes`、`dimensions`、`duration`。
+- `folder_order` —— 子文件夹位置：`first`（排在文件前面）或 `last`（排在文件后面）。
 - `slideshow_loop`、`panel_position`（`bottom` / `top` / `left` / `right`）、`crop_thumbnails`、`wall_cell`（90–320）、`window_title_info`、`fullscreen_info_bar`、`show_status_bar` —— 常规界面行为。
 - `theme`（`dark` / `light`）、`accent_color`（RGB）、`checkerboard`、`ui_scale`（0.8–1.5）。
 - `scale_filter`（`nearest` / `bilinear` / `bicubic` / `lanczos3`）、`smooth_upscaling`、`mipmaps`、`zoom_step`（0.05–1.0）、`zoom_absolute`。
@@ -225,7 +229,7 @@ test_images/     6 张测试用 PNG 图片
 cargo test
 ```
 
-共 31 个单元测试，覆盖扩展名扫描、按名称/时间/大小的自然排序、相邻文件夹查找、缩放解码档位与尺寸、alpha 处理、EXIF 方向、侧边栏盘符根节点、配置默认值/迁移/范围修正、语言识别与占位符，以及快捷键解析/校验/冲突清理。
+共 47 个单元测试，覆盖扩展名扫描、按名称/时间/大小/类型/扩展名/尺寸/时长排序、分组、文件夹排序、相邻文件夹查找、缩放解码档位与尺寸、alpha 处理、EXIF 方向、侧边栏盘符根节点、配置默认值/迁移/范围修正、语言识别与占位符，以及快捷键解析/校验/冲突清理。
 
 ## 许可证
 

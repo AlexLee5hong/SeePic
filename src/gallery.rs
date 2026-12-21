@@ -1,13 +1,22 @@
-use crate::config::SortMode;
+use crate::config::{
+    FolderOrder, GroupBy, SortDirection, SortField, SortMode, SortSettings,
+};
+use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 支持的图片扩展名（小写，不含点；与 Path::extension() 返回值一致）
 pub const IMAGE_EXTS: &[&str] = &[
     "jpg", "jpeg", "jpe", "jfif", "png", "apng", "gif", "bmp", "dib", "webp", "tif", "tiff", "ico",
     "hdr",
 ];
+
+const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
 
 /// 判断文件是否为支持的图片格式
 pub fn is_image_file(path: &Path) -> bool {
@@ -20,89 +29,517 @@ pub fn is_image_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// 图片类型名（用于“类型”排序与分组）
+pub fn image_type_name(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg" | "jpe" | "jfif") => "JPEG",
+        Some("png" | "apng") => "PNG",
+        Some("gif") => "GIF",
+        Some("bmp" | "dib") => "BMP",
+        Some("webp") => "WEBP",
+        Some("tif" | "tiff") => "TIFF",
+        Some("ico") => "ICO",
+        Some("hdr") => "HDR",
+        _ => "OTHER",
+    }
+}
+
 /// 扫描目录中的图片文件，按文件名自然排序
 #[cfg(test)]
 pub fn scan_dir(dir: &Path) -> Vec<PathBuf> {
     scan_dir_sorted(dir, SortMode::NameAsc)
 }
 
-/// 按指定排序模式扫描目录中的图片文件
+/// 按指定排序模式扫描目录中的图片文件（不分组，文件夹排在前）
+#[allow(dead_code)]
 pub fn scan_dir_sorted(dir: &Path, mode: SortMode) -> Vec<PathBuf> {
-    let mut items: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for e in entries.filter_map(|e| e.ok()) {
-            let p = e.path();
-            // 先按扩展名过滤，避免对目录/非图片文件逐个查询元数据
-            if !is_image_file(&p) {
-                continue;
-            }
-            let is_file = e
-                .file_type()
-                .map(|t| t.is_file())
-                .unwrap_or_else(|_| p.is_file());
-            if is_file {
-                items.push(p);
-            }
-        }
-        match mode {
-            SortMode::NameAsc => items.sort_by(|a, b| natural_cmp(a, b)),
-            SortMode::NameDesc => items.sort_by(|a, b| natural_cmp(b, a)),
-            SortMode::Newest => {
-                let mut keyed: Vec<(u128, PathBuf)> = items
-                    .into_iter()
-                    .map(|p| (modified_nanos(&p), p))
-                    .collect();
-                keyed.sort_by(|a, b| {
-                    b.0.cmp(&a.0).then_with(|| natural_cmp(&a.1, &b.1))
-                });
-                items = keyed.into_iter().map(|(_, p)| p).collect();
-            }
-            SortMode::Oldest => {
-                let mut keyed: Vec<(u128, PathBuf)> = items
-                    .into_iter()
-                    .map(|p| (modified_nanos(&p), p))
-                    .collect();
-                keyed.sort_by(|a, b| {
-                    a.0.cmp(&b.0).then_with(|| natural_cmp(&a.1, &b.1))
-                });
-                items = keyed.into_iter().map(|(_, p)| p).collect();
-            }
-            SortMode::Largest => {
-                let mut keyed: Vec<(u64, PathBuf)> = items
-                    .into_iter()
-                    .map(|p| (file_size(&p), p))
-                    .collect();
-                keyed.sort_by(|a, b| {
-                    b.0.cmp(&a.0).then_with(|| natural_cmp(&a.1, &b.1))
-                });
-                items = keyed.into_iter().map(|(_, p)| p).collect();
-            }
-            SortMode::Smallest => {
-                let mut keyed: Vec<(u64, PathBuf)> = items
-                    .into_iter()
-                    .map(|p| (file_size(&p), p))
-                    .collect();
-                keyed.sort_by(|a, b| {
-                    a.0.cmp(&b.0).then_with(|| natural_cmp(&a.1, &b.1))
-                });
-                items = keyed.into_iter().map(|(_, p)| p).collect();
-            }
-        }
-    }
-    items
+    Gallery::with_settings(
+        dir.to_path_buf(),
+        SortSettings {
+            mode,
+            group_by: GroupBy::None,
+            folder_order: FolderOrder::First,
+        },
+    )
+    .files
 }
 
-fn modified_nanos(path: &Path) -> u128 {
-    fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+/// 文件/文件夹元数据缓存
+#[derive(Clone, Debug, Default)]
+pub struct FileMeta {
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: u128,
+    pub created: u128,
+    pub attributes: u32,
+    /// 图片像素尺寸（仅在按尺寸排序/分组时按需读取）
+    pub dimensions: Option<(u32, u32)>,
+    /// 动画总时长（毫秒；静态图片为 0，仅在按时长排序/分组时按需读取）
+    pub duration_ms: Option<u64>,
+}
+
+impl FileMeta {
+    /// 属性排序等级：普通 < 只读 < 隐藏 < 系统
+    fn attribute_rank(&self) -> u8 {
+        if self.attributes & FILE_ATTRIBUTE_SYSTEM != 0 {
+            3
+        } else if self.attributes & FILE_ATTRIBUTE_HIDDEN != 0 {
+            2
+        } else if self.attributes & FILE_ATTRIBUTE_READONLY != 0 {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn area(&self) -> u64 {
+        self.dimensions
+            .map(|(w, h)| w as u64 * h as u64)
+            .unwrap_or(0)
+    }
+}
+
+/// 图片墙中的一项：子文件夹或图片文件
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WallEntry {
+    pub path: PathBuf,
+    /// 图片在画廊显示顺序中的索引；文件夹为 None
+    pub image_index: Option<usize>,
+    pub is_dir: bool,
+}
+
+struct ScannedDir {
+    files: Vec<PathBuf>,
+    folders: Vec<PathBuf>,
+    meta: HashMap<PathBuf, FileMeta>,
+}
+
+fn is_hidden_name(path: &Path) -> bool {
+    path.file_name()
+        .map(|n| n.to_string_lossy().starts_with('.'))
+        .unwrap_or(false)
+}
+
+fn metadata_attributes(meta: &fs::Metadata, path: &Path) -> u32 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let _ = path;
+        meta.file_attributes()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut attrs = 0u32;
+        if meta.permissions().readonly() {
+            attrs |= FILE_ATTRIBUTE_READONLY;
+        }
+        if is_hidden_name(path) {
+            attrs |= FILE_ATTRIBUTE_HIDDEN;
+        }
+        attrs
+    }
+}
+
+fn system_time_nanos(t: Option<SystemTime>) -> u128 {
+    t.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0)
 }
 
-fn file_size(path: &Path) -> u64 {
-    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+fn meta_for(path: &Path, meta: Option<&fs::Metadata>, is_dir: bool) -> FileMeta {
+    let Some(meta) = meta else {
+        return FileMeta {
+            is_dir,
+            ..FileMeta::default()
+        };
+    };
+    let modified = system_time_nanos(meta.modified().ok());
+    let created = system_time_nanos(meta.created().ok().or_else(|| meta.modified().ok()));
+    FileMeta {
+        is_dir,
+        size: if is_dir { 0 } else { meta.len() },
+        modified,
+        created,
+        attributes: metadata_attributes(meta, path),
+        dimensions: None,
+        duration_ms: None,
+    }
+}
+
+/// 扫描目录中的图片与子文件夹，并缓存基础元数据（不读取图片头）
+fn scan_dir_raw(dir: &Path) -> ScannedDir {
+    let mut scanned = ScannedDir {
+        files: Vec::new(),
+        folders: Vec::new(),
+        meta: HashMap::new(),
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return scanned;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if is_hidden_name(&path) {
+                continue;
+            }
+            let meta = entry.metadata().ok();
+            scanned
+                .meta
+                .insert(path.clone(), meta_for(&path, meta.as_ref(), true));
+            scanned.folders.push(path);
+        } else if file_type.is_file() && is_image_file(&path) {
+            let meta = entry.metadata().ok();
+            scanned
+                .meta
+                .insert(path.clone(), meta_for(&path, meta.as_ref(), false));
+            scanned.files.push(path);
+        }
+    }
+    scanned
+}
+
+fn extension_lower(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn probe_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    reader.into_dimensions().ok()
+}
+
+fn sum_frame_delays<I>(frames: I) -> u64
+where
+    I: Iterator<Item = image::ImageResult<image::Frame>>,
+{
+    // 用微秒累计，避免逐帧取整带来的误差
+    let mut total_us: u64 = 0;
+    for frame in frames.flatten() {
+        let (num, den) = frame.delay().numer_denom_ms();
+        if den > 0 {
+            total_us = total_us.saturating_add((num as u64).saturating_mul(1_000) / den as u64);
+        }
+    }
+    total_us / 1_000
+}
+
+/// 读取动画图片的总时长（毫秒）。静态图片与无法解码的文件返回 0。
+fn probe_duration_ms(path: &Path) -> u64 {
+    use image::AnimationDecoder;
+    let Ok(reader) = image::ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
+    else {
+        return 0;
+    };
+    let Some(format) = reader.format() else {
+        return 0;
+    };
+    let Ok(file) = fs::File::open(path) else {
+        return 0;
+    };
+    match format {
+        image::ImageFormat::Gif => {
+            let Ok(decoder) = image::codecs::gif::GifDecoder::new(BufReader::new(file)) else {
+                return 0;
+            };
+            sum_frame_delays(decoder.into_frames())
+        }
+        image::ImageFormat::Png => {
+            let Ok(decoder) = image::codecs::png::PngDecoder::new(BufReader::new(file)) else {
+                return 0;
+            };
+            if !decoder.is_apng().unwrap_or(false) {
+                return 0;
+            }
+            let Ok(apng) = decoder.apng() else {
+                return 0;
+            };
+            sum_frame_delays(apng.into_frames())
+        }
+        image::ImageFormat::WebP => {
+            let Ok(decoder) = image::codecs::webp::WebPDecoder::new(BufReader::new(file)) else {
+                return 0;
+            };
+            sum_frame_delays(decoder.into_frames())
+        }
+        _ => 0,
+    }
+}
+
+fn attribute_group_key(meta: &FileMeta) -> &'static str {
+    match meta.attribute_rank() {
+        1 => "attr_readonly",
+        2 => "attr_hidden",
+        3 => "attr_system",
+        _ => "attr_normal",
+    }
+}
+
+/// 分组排序键与显示键（同一分组内键相同）。排序键越大越“新/大/晚”。
+fn group_rank_key(
+    path: &Path,
+    meta: &FileMeta,
+    group: GroupBy,
+    now: u128,
+) -> (i32, String) {
+    match group {
+        GroupBy::None => (0, String::new()),
+        GroupBy::Name => {
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let first = name.chars().next().unwrap_or('#');
+            if first.is_ascii_digit() {
+                (0, "#".to_string())
+            } else if first.is_alphabetic() {
+                let upper = first
+                    .to_uppercase()
+                    .next()
+                    .unwrap_or(first)
+                    .to_string();
+                (1, upper)
+            } else {
+                (0, "#".to_string())
+            }
+        }
+        GroupBy::Modified | GroupBy::Created => {
+            let time = if group == GroupBy::Modified {
+                meta.modified
+            } else {
+                meta.created
+            };
+            if time == 0 {
+                return (0, "date_earlier".to_string());
+            }
+            let age_days = now.saturating_sub(time) / (24 * 60 * 60 * 1_000_000_000u128);
+            if age_days == 0 {
+                (4, "date_today".to_string())
+            } else if age_days == 1 {
+                (3, "date_yesterday".to_string())
+            } else if age_days < 7 {
+                (2, "date_week".to_string())
+            } else if age_days < 30 {
+                (1, "date_month".to_string())
+            } else {
+                (0, "date_earlier".to_string())
+            }
+        }
+        GroupBy::Type => {
+            if meta.is_dir {
+                (0, "folder".to_string())
+            } else {
+                (0, image_type_name(path).to_ascii_lowercase())
+            }
+        }
+        GroupBy::Size => {
+            let size = meta.size;
+            if size < 100 * 1024 {
+                (0, "size_0".to_string())
+            } else if size < 1024 * 1024 {
+                (1, "size_1".to_string())
+            } else if size < 10 * 1024 * 1024 {
+                (2, "size_2".to_string())
+            } else if size < 100 * 1024 * 1024 {
+                (3, "size_3".to_string())
+            } else {
+                (4, "size_4".to_string())
+            }
+        }
+        GroupBy::Extension => {
+            if meta.is_dir {
+                (0, "folder".to_string())
+            } else {
+                let ext = extension_lower(path);
+                if ext.is_empty() {
+                    (0, "ext_none".to_string())
+                } else {
+                    (0, format!(".{ext}"))
+                }
+            }
+        }
+        GroupBy::Attributes => (meta.attribute_rank() as i32, attribute_group_key(meta).to_string()),
+        GroupBy::Dimensions => {
+            if meta.is_dir {
+                return (0, "dim_unknown".to_string());
+            }
+            let area = meta.area();
+            if area == 0 {
+                (0, "dim_unknown".to_string())
+            } else if area <= 1_000_000 {
+                (1, "dim_lt1".to_string())
+            } else if area <= 4_000_000 {
+                (2, "dim_1_4".to_string())
+            } else if area <= 16_000_000 {
+                (3, "dim_4_16".to_string())
+            } else {
+                (4, "dim_gt16".to_string())
+            }
+        }
+        GroupBy::Duration => {
+            let ms = if meta.is_dir {
+                0
+            } else {
+                meta.duration_ms.unwrap_or(0)
+            };
+            if ms == 0 {
+                (0, "dur_static".to_string())
+            } else if ms < 5_000 {
+                (1, "dur_lt5".to_string())
+            } else if ms < 30_000 {
+                (2, "dur_5_30".to_string())
+            } else {
+                (3, "dur_gt30".to_string())
+            }
+        }
+    }
+}
+
+/// 字段比较（包含方向）；不包含分组与文件夹优先
+fn compare_field(
+    a: &Path,
+    b: &Path,
+    meta: &HashMap<PathBuf, FileMeta>,
+    mode: SortMode,
+) -> Ordering {
+    let default_meta = FileMeta::default();
+    let ma = meta.get(a).unwrap_or(&default_meta);
+    let mb = meta.get(b).unwrap_or(&default_meta);
+    let ord = match mode.field() {
+        SortField::Name => natural_cmp(a, b),
+        SortField::Modified => ma.modified.cmp(&mb.modified),
+        SortField::Created => ma.created.cmp(&mb.created),
+        SortField::Type => {
+            let ka = if ma.is_dir {
+                "0_folder".to_string()
+            } else {
+                image_type_name(a).to_ascii_lowercase()
+            };
+            let kb = if mb.is_dir {
+                "0_folder".to_string()
+            } else {
+                image_type_name(b).to_ascii_lowercase()
+            };
+            natural_str_cmp(&ka, &kb)
+        }
+        SortField::Size => ma.size.cmp(&mb.size),
+        SortField::Extension => {
+            let ea = if ma.is_dir {
+                String::new()
+            } else {
+                extension_lower(a)
+            };
+            let eb = if mb.is_dir {
+                String::new()
+            } else {
+                extension_lower(b)
+            };
+            natural_str_cmp(&ea, &eb)
+        }
+        SortField::Attributes => ma
+            .attribute_rank()
+            .cmp(&mb.attribute_rank())
+            .then_with(|| ma.attributes.cmp(&mb.attributes)),
+        SortField::Dimensions => {
+            let da = ma.dimensions.unwrap_or((0, 0));
+            let db = mb.dimensions.unwrap_or((0, 0));
+            (ma.area(), da.0, da.1).cmp(&(mb.area(), db.0, db.1))
+        }
+        SortField::Duration => ma
+            .duration_ms
+            .unwrap_or(0)
+            .cmp(&mb.duration_ms.unwrap_or(0)),
+    };
+    let ord = if mode.direction() == SortDirection::Descending {
+        ord.reverse()
+    } else {
+        ord
+    };
+    // 主键相同时按自然文件名升序，保证顺序稳定
+    ord.then_with(|| natural_cmp(a, b))
+}
+
+fn compare_group(
+    a: &Path,
+    b: &Path,
+    meta: &HashMap<PathBuf, FileMeta>,
+    group: GroupBy,
+    direction: SortDirection,
+    now: u128,
+) -> Ordering {
+    let default_meta = FileMeta::default();
+    let ma = meta.get(a).unwrap_or(&default_meta);
+    let mb = meta.get(b).unwrap_or(&default_meta);
+    let (ra, ka) = group_rank_key(a, ma, group, now);
+    let (rb, kb) = group_rank_key(b, mb, group, now);
+    let ord = ra.cmp(&rb).then_with(|| natural_str_cmp(&ka, &kb));
+    if direction == SortDirection::Descending {
+        ord.reverse()
+    } else {
+        ord
+    }
+}
+
+fn compare_entries(
+    a: &Path,
+    b: &Path,
+    meta: &HashMap<PathBuf, FileMeta>,
+    mode: SortMode,
+    group: GroupBy,
+    folder_order: FolderOrder,
+    now: u128,
+    apply_folder_order: bool,
+) -> Ordering {
+    if group != GroupBy::None {
+        let ord = compare_group(a, b, meta, group, mode.direction(), now);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    if apply_folder_order {
+        let default_meta = FileMeta::default();
+        let a_dir = meta.get(a).unwrap_or(&default_meta).is_dir;
+        let b_dir = meta.get(b).unwrap_or(&default_meta).is_dir;
+        if a_dir != b_dir {
+            return match folder_order {
+                FolderOrder::First => {
+                    if a_dir {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    }
+                }
+                FolderOrder::Last => {
+                    if a_dir {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    }
+                }
+            };
+        }
+    }
+    compare_field(a, b, meta, mode)
 }
 
 /// 目录是否包含至少一张支持的图片
@@ -165,10 +602,13 @@ pub fn sibling_dir_with_images(current: &Path, delta: i32) -> Option<PathBuf> {
 }
 
 /// 自然排序：file2.png < file10.png
-fn natural_cmp(a: &Path, b: &Path) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
+fn natural_cmp(a: &Path, b: &Path) -> Ordering {
     let sa = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let sb = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    natural_str_cmp(sa, sb)
+}
+
+fn natural_str_cmp(sa: &str, sb: &str) -> Ordering {
     let mut ia = 0usize;
     let mut ib = 0usize;
     loop {
@@ -205,16 +645,26 @@ fn next_chunk(s: &str, from: usize) -> (&str, usize) {
     (&s[start..i], i)
 }
 
-/// 画廊：维护当前目录、图片列表、当前索引
+/// 画廊：维护当前目录、图片列表、子文件夹、当前索引与排序元数据
 #[derive(Debug)]
 pub struct Gallery {
     pub dir: PathBuf,
     pub files: Vec<PathBuf>,
+    /// 当前目录下的子文件夹（受文件夹排序影响，但不参与图片导航）
+    pub folders: Vec<PathBuf>,
     pub index: usize,
     /// 随机播放顺序（打乱的索引序列），None 表示顺序播放
     pub shuffle_order: Option<Vec<usize>>,
     /// 当前排序模式
     pub sort_mode: SortMode,
+    /// 当前分组依据
+    pub group_by: GroupBy,
+    /// 文件夹排在文件前面或后面
+    pub folder_order: FolderOrder,
+    /// 路径 → 元数据
+    meta: HashMap<PathBuf, FileMeta>,
+    /// 图片墙显示顺序（文件夹 + 图片，已按分组/文件夹设置排列）
+    wall_order: Vec<WallEntry>,
 }
 
 impl Gallery {
@@ -223,27 +673,125 @@ impl Gallery {
         Self::with_sort(dir, SortMode::NameAsc)
     }
 
+    #[allow(dead_code)]
     pub fn with_sort(dir: PathBuf, sort_mode: SortMode) -> Self {
-        let files = scan_dir_sorted(&dir, sort_mode);
-        Self {
+        Self::with_settings(
             dir,
-            files,
+            SortSettings {
+                mode: sort_mode,
+                group_by: GroupBy::None,
+                folder_order: FolderOrder::First,
+            },
+        )
+    }
+
+    pub fn with_settings(dir: PathBuf, settings: SortSettings) -> Self {
+        let scanned = scan_dir_raw(&dir);
+        let mut gallery = Self {
+            dir,
+            files: scanned.files,
+            folders: scanned.folders,
             index: 0,
             shuffle_order: None,
-            sort_mode,
+            sort_mode: settings.mode,
+            group_by: settings.group_by,
+            folder_order: settings.folder_order,
+            meta: scanned.meta,
+            wall_order: Vec::new(),
+        };
+        gallery.ensure_media();
+        gallery.sort_files_and_folders();
+        gallery.rebuild_wall_order();
+        gallery
+    }
+
+    fn ensure_media(&mut self) {
+        let need_dims = self.sort_mode.field() == SortField::Dimensions
+            || self.group_by == GroupBy::Dimensions;
+        let need_duration = self.sort_mode.field() == SortField::Duration
+            || self.group_by == GroupBy::Duration;
+        if !need_dims && !need_duration {
+            return;
+        }
+        for path in &self.files {
+            let Some(meta) = self.meta.get_mut(path) else {
+                continue;
+            };
+            if need_dims && meta.dimensions.is_none() {
+                meta.dimensions = probe_dimensions(path);
+            }
+            if need_duration && meta.duration_ms.is_none() {
+                meta.duration_ms = Some(probe_duration_ms(path));
+            }
         }
     }
 
-    /// 更改排序模式并保持当前图片（若仍存在）
-    pub fn set_sort_mode(&mut self, mode: SortMode) {
-        if self.sort_mode != mode {
-            self.sort_mode = mode;
+    fn sort_files_and_folders(&mut self) {
+        let mode = self.sort_mode;
+        let group = self.group_by;
+        let folder_order = self.folder_order;
+        let now = now_nanos();
+        let meta = &self.meta;
+        self.files.sort_by(|a, b| {
+            compare_entries(a, b, meta, mode, group, folder_order, now, false)
+        });
+        self.folders.sort_by(|a, b| {
+            compare_entries(a, b, meta, mode, group, folder_order, now, false)
+        });
+    }
+
+    /// 当前生效的分组（随机播放时暂停分组，避免同一组被打散成多个标题）
+    pub fn active_group_by(&self) -> GroupBy {
+        if self.shuffle_order.is_some() {
+            GroupBy::None
+        } else {
+            self.group_by
+        }
+    }
+
+    pub fn current_settings(&self) -> SortSettings {
+        SortSettings {
+            mode: self.sort_mode,
+            group_by: self.group_by,
+            folder_order: self.folder_order,
+        }
+    }
+
+    /// 更改完整排序设置并保持当前图片（若仍存在）
+    pub fn set_sort_settings(&mut self, settings: SortSettings) {
+        if self.current_settings() != settings {
+            self.sort_mode = settings.mode;
+            self.group_by = settings.group_by;
+            self.folder_order = settings.folder_order;
             self.rescan();
         }
     }
 
+    /// 更改排序模式并保持当前图片（若仍存在）
+    #[allow(dead_code)]
+    pub fn set_sort_mode(&mut self, mode: SortMode) {
+        let mut settings = self.current_settings();
+        settings.mode = mode;
+        self.set_sort_settings(settings);
+    }
+
     pub fn len(&self) -> usize {
         self.files.len()
+    }
+
+    pub fn wall_items(&self) -> &[WallEntry] {
+        &self.wall_order
+    }
+
+    /// 某个路径所属的分组键；未分组或随机播放时返回 None
+    pub fn group_for(&self, path: &Path) -> Option<String> {
+        let group = self.active_group_by();
+        if group == GroupBy::None {
+            return None;
+        }
+        let default_meta = FileMeta::default();
+        let meta = self.meta.get(path).unwrap_or(&default_meta);
+        Some(group_rank_key(path, meta, group, now_nanos()).1)
     }
 
     /// 当前显示的图片（考虑随机顺序）
@@ -341,18 +889,26 @@ impl Gallery {
             self.index = self.real_index().unwrap_or(0);
             self.shuffle_order = None;
         }
+        self.rebuild_wall_order();
     }
 
     /// 从文件列表重建，保持当前文件
     pub fn rescan(&mut self) {
         let cur = self.current().cloned();
         let shuffled = self.shuffle_order.take().is_some();
-        self.files = scan_dir_sorted(&self.dir, self.sort_mode);
+        let scanned = scan_dir_raw(&self.dir);
+        self.files = scanned.files;
+        self.folders = scanned.folders;
+        self.meta = scanned.meta;
+        self.ensure_media();
+        self.sort_files_and_folders();
         if let Some(c) = cur {
             if let Some(pos) = self.files.iter().position(|f| f == &c) {
                 self.index = pos;
                 if shuffled {
                     self.toggle_shuffle();
+                } else {
+                    self.rebuild_wall_order();
                 }
                 return;
             }
@@ -362,7 +918,92 @@ impl Gallery {
         }
         if shuffled {
             self.toggle_shuffle();
+        } else {
+            self.rebuild_wall_order();
         }
+    }
+
+    /// 重建图片墙显示顺序：未分组时按文件夹设置放在图片前/后；
+    /// 分组时把子文件夹与图片一起按分组和字段排序。
+    fn rebuild_wall_order(&mut self) {
+        let mut order: Vec<WallEntry> = Vec::with_capacity(self.files.len() + self.folders.len());
+        let mut display_of: HashMap<PathBuf, usize> = HashMap::with_capacity(self.files.len());
+        for di in 0..self.files.len() {
+            if let Some(path) = self.at(di) {
+                display_of.insert(path.clone(), di);
+            }
+        }
+
+        if self.group_by != GroupBy::None && self.shuffle_order.is_none() {
+            let mut all: Vec<PathBuf> = self
+                .folders
+                .iter()
+                .cloned()
+                .chain(self.files.iter().cloned())
+                .collect();
+            let now = now_nanos();
+            let mode = self.sort_mode;
+            let group = self.group_by;
+            let folder_order = self.folder_order;
+            let meta = &self.meta;
+            all.sort_by(|a, b| {
+                compare_entries(a, b, meta, mode, group, folder_order, now, true)
+            });
+            for path in all {
+                let is_dir = self
+                    .meta
+                    .get(&path)
+                    .map(|m| m.is_dir)
+                    .unwrap_or(false);
+                if is_dir {
+                    order.push(WallEntry {
+                        path,
+                        image_index: None,
+                        is_dir: true,
+                    });
+                } else if let Some(&image_index) = display_of.get(&path) {
+                    order.push(WallEntry {
+                        path,
+                        image_index: Some(image_index),
+                        is_dir: false,
+                    });
+                }
+            }
+        } else {
+            let folder_entries: Vec<WallEntry> = self
+                .folders
+                .iter()
+                .map(|path| WallEntry {
+                    path: path.clone(),
+                    image_index: None,
+                    is_dir: true,
+                })
+                .collect();
+            let image_entries: Vec<WallEntry> = self
+                .files
+                .iter()
+                .enumerate()
+                .map(|(real_index, path)| WallEntry {
+                    path: path.clone(),
+                    image_index: display_of.get(path).copied().or(match &self.shuffle_order {
+                        Some(order) => order.iter().position(|&x| x == real_index),
+                        None => Some(real_index),
+                    }),
+                    is_dir: false,
+                })
+                .collect();
+            match self.folder_order {
+                FolderOrder::First => {
+                    order.extend(folder_entries);
+                    order.extend(image_entries);
+                }
+                FolderOrder::Last => {
+                    order.extend(image_entries);
+                    order.extend(folder_entries);
+                }
+            }
+        }
+        self.wall_order = order;
     }
 
     /// 移除指定真实索引的文件（删除后调用）
@@ -380,6 +1021,7 @@ impl Gallery {
             if self.index >= self.files.len() {
                 self.index = self.files.len().saturating_sub(1);
             }
+            self.rebuild_wall_order();
         }
     }
 }
@@ -394,9 +1036,14 @@ mod tests {
                 .iter()
                 .map(PathBuf::from)
                 .collect(),
+            folders: Vec::new(),
             index: 1,
             shuffle_order: Some(vec![2, 0, 1]),
             sort_mode: SortMode::NameAsc,
+            group_by: GroupBy::None,
+            folder_order: FolderOrder::First,
+            meta: HashMap::new(),
+            wall_order: Vec::new(),
         }
     }
 
@@ -527,6 +1174,143 @@ mod tests {
         gallery.set_sort_mode(SortMode::NameDesc);
         assert_eq!(gallery.current(), Some(&dir.join("b.png")));
         assert_eq!(gallery.index, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sort_by_type_extension_created_dimensions_and_attributes() {
+        let dir = temp_dir("sort_extra");
+        let p_wide = dir.join("wide.png");
+        let p_tall = dir.join("tall.jpg");
+        image::RgbaImage::new(8, 2).save(&p_wide).unwrap();
+        image::RgbImage::new(2, 10).save(&p_tall).unwrap();
+        std::fs::write(dir.join("note.txt"), b"x").unwrap();
+
+        let by_type = scan_dir_sorted(&dir, SortMode::TypeAsc);
+        assert_eq!(names(&by_type), vec!["tall.jpg", "wide.png"]);
+        let by_ext = scan_dir_sorted(&dir, SortMode::ExtensionDesc);
+        assert_eq!(names(&by_ext), vec!["wide.png", "tall.jpg"]);
+        let by_dim = scan_dir_sorted(&dir, SortMode::DimensionsAsc);
+        assert_eq!(names(&by_dim), vec!["wide.png", "tall.jpg"]);
+        let by_dim_desc = scan_dir_sorted(&dir, SortMode::DimensionsDesc);
+        assert_eq!(names(&by_dim_desc), vec!["tall.jpg", "wide.png"]);
+        // 创建日期可由配置排序；至少保证是有效排序并保留全部文件
+        assert_eq!(scan_dir_sorted(&dir, SortMode::CreatedAsc).len(), 2);
+        assert_eq!(scan_dir_sorted(&dir, SortMode::AttributesAsc).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folders_can_be_ordered_before_or_after_files_and_navigate_by_entry() {
+        let dir = temp_dir("folders");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.png"), b"x").unwrap();
+        std::fs::write(dir.join("b.png"), b"x").unwrap();
+
+        let first = Gallery::with_settings(
+            dir.clone(),
+            SortSettings {
+                mode: SortMode::NameAsc,
+                group_by: GroupBy::None,
+                folder_order: FolderOrder::First,
+            },
+        );
+        let entries: Vec<String> = first
+            .wall_items()
+            .iter()
+            .map(|e| e.path.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["sub", "a.png", "b.png"]);
+        assert!(first.wall_items()[0].is_dir);
+
+        let last = Gallery::with_settings(
+            dir.clone(),
+            SortSettings {
+                mode: SortMode::NameAsc,
+                group_by: GroupBy::None,
+                folder_order: FolderOrder::Last,
+            },
+        );
+        let entries: Vec<String> = last
+            .wall_items()
+            .iter()
+            .map(|e| e.path.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["a.png", "b.png", "sub"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grouping_orders_groups_and_keeps_them_contiguous() {
+        let dir = temp_dir("grouping");
+        std::fs::write(dir.join("b.png"), b"x").unwrap();
+        std::fs::write(dir.join("a.png"), b"x").unwrap();
+        std::fs::write(dir.join("c.jpg"), b"x").unwrap();
+
+        let gallery = Gallery::with_settings(
+            dir.clone(),
+            SortSettings {
+                mode: SortMode::NameDesc,
+                group_by: GroupBy::Name,
+                folder_order: FolderOrder::First,
+            },
+        );
+        let groups: Vec<String> = gallery
+            .files
+            .iter()
+            .map(|p| gallery.group_for(p).unwrap())
+            .collect();
+        assert_eq!(groups, vec!["C", "B", "A"]);
+        assert_eq!(names(&gallery.files), vec!["c.jpg", "b.png", "a.png"]);
+
+        let by_type = Gallery::with_settings(
+            dir.clone(),
+            SortSettings {
+                mode: SortMode::NameAsc,
+                group_by: GroupBy::Type,
+                folder_order: FolderOrder::First,
+            },
+        );
+        let types: Vec<String> = by_type
+            .files
+            .iter()
+            .map(|p| by_type.group_for(p).unwrap())
+            .collect();
+        assert_eq!(types, vec!["jpeg", "png", "png"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duration_sort_reads_animated_gif_lengths() {
+        use image::{Delay, Frame};
+
+        fn write_gif(path: &Path, ms: u64) {
+            let file = std::fs::File::create(path).unwrap();
+            let mut encoder = image::codecs::gif::GifEncoder::new(file);
+            let mut img = image::RgbaImage::new(2, 2);
+            img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+            let frame = Frame::from_parts(img.clone(), 0, 0, Delay::from_numer_denom_ms(ms as u32, 1));
+            let frame2 = Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(ms as u32, 1));
+            encoder.encode_frames([frame, frame2]).unwrap();
+        }
+
+        let dir = temp_dir("duration");
+        image::RgbaImage::new(2, 2).save(dir.join("still.png")).unwrap();
+        write_gif(&dir.join("short.gif"), 100);
+        write_gif(&dir.join("long.gif"), 300);
+
+        assert_eq!(probe_duration_ms(&dir.join("still.png")), 0);
+        assert_eq!(probe_duration_ms(&dir.join("short.gif")), 200);
+        assert_eq!(probe_duration_ms(&dir.join("long.gif")), 600);
+
+        assert_eq!(
+            names(&scan_dir_sorted(&dir, SortMode::DurationAsc)),
+            vec!["still.png", "short.gif", "long.gif"]
+        );
+        assert_eq!(
+            names(&scan_dir_sorted(&dir, SortMode::DurationDesc)),
+            vec!["long.gif", "short.gif", "still.png"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

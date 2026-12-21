@@ -1,4 +1,6 @@
-use crate::config::{Config, NavMode, PanelPosition};
+use crate::config::{
+    Config, FolderOrder, GroupBy, NavMode, PanelPosition, SortDirection, SortField, SortMode,
+};
 use crate::gallery::{sibling_dir_with_images, Gallery};
 use crate::i18n::{K, Lang};
 use crate::loader::{image_texture_options, ImageLoadParams, ImageLoader, Loaded};
@@ -45,6 +47,48 @@ enum EditMode {
     None,
     Crop,
 }
+
+/// 排序菜单当前展开的子菜单
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum SortSubmenu {
+    None,
+    Group,
+    Folder,
+}
+
+/// 排序菜单产生的动作
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum SortMenuAction {
+    Field(SortField),
+    Direction(SortDirection),
+    Group(GroupBy),
+    Folder(FolderOrder),
+}
+
+const SORT_FIELDS: [SortField; 9] = [
+    SortField::Name,
+    SortField::Modified,
+    SortField::Type,
+    SortField::Size,
+    SortField::Created,
+    SortField::Extension,
+    SortField::Attributes,
+    SortField::Dimensions,
+    SortField::Duration,
+];
+
+const SORT_GROUPS: [GroupBy; 10] = [
+    GroupBy::None,
+    GroupBy::Name,
+    GroupBy::Modified,
+    GroupBy::Type,
+    GroupBy::Size,
+    GroupBy::Created,
+    GroupBy::Extension,
+    GroupBy::Attributes,
+    GroupBy::Dimensions,
+    GroupBy::Duration,
+];
 
 /// 应用主状态
 pub struct App {
@@ -132,6 +176,12 @@ pub struct App {
     confirm_delete: Option<(bool, PathBuf)>,
     /// 上次发送给窗口标题栏的文本（仅在变化时发送命令）
     last_title: String,
+    /// 右上角排序菜单是否展开
+    sort_menu_open: bool,
+    /// 排序菜单展开的子菜单
+    sort_submenu: SortSubmenu,
+    /// 排序按钮屏幕矩形（用于菜单定位与点击外部关闭）
+    sort_button_rect: Rect,
 }
 
 impl App {
@@ -143,7 +193,7 @@ impl App {
         let pal = Palette::from_config(&config);
         let show_panel = config.show_panel;
         let (dir, file) = resolve_initial_path(initial_path.as_deref());
-        let mut gallery = Gallery::with_sort(dir, config.sort_mode);
+        let mut gallery = Gallery::with_settings(dir, config.sort_settings());
         if let Some(f) = &file {
             if let Some(pos) = gallery.files.iter().position(|p| p == f) {
                 gallery.index = pos;
@@ -221,6 +271,9 @@ impl App {
             settings_ui: SettingsUi::default(),
             confirm_delete: None,
             last_title: String::new(),
+            sort_menu_open: false,
+            sort_submenu: SortSubmenu::None,
+            sort_button_rect: Rect::NOTHING,
         };
         app.last_title = app.window_title();
         app
@@ -361,7 +414,7 @@ impl App {
 
     /// 打开目录（默认进入图片墙视图）
     fn open_directory(&mut self, dir: PathBuf) {
-        self.gallery = Gallery::with_sort(dir, self.config.sort_mode);
+        self.gallery = Gallery::with_settings(dir, self.config.sort_settings());
         self.slideshow = false;
         self.slideshow_timer = 0.0;
         self.view = View::Wall;
@@ -375,6 +428,8 @@ impl App {
         self.pan = Vec2::ZERO;
         self.fit_mode = FitMode::Window;
         self.wall_scroll_pending = false;
+        self.sort_menu_open = false;
+        self.sort_submenu = SortSubmenu::None;
         self.reset_thumb_scroll();
     }
 
@@ -393,7 +448,7 @@ impl App {
 
     /// 切换到同级的另一个目录（保持当前视图和幻灯片状态）
     fn replace_directory(&mut self, dir: PathBuf, select_last: bool, cc: &Context) {
-        let mut gallery = Gallery::with_sort(dir, self.config.sort_mode);
+        let mut gallery = Gallery::with_settings(dir, self.config.sort_settings());
         if select_last && !gallery.files.is_empty() {
             gallery.last();
         }
@@ -466,6 +521,8 @@ impl App {
     /// 打开单图视图（当前选中项）；图片未变化时保留已加载内容
     fn open_single(&mut self, cc: &Context) {
         self.view = View::Gallery;
+        self.sort_menu_open = false;
+        self.sort_submenu = SortSubmenu::None;
         let need_load = match &self.loaded {
             Some(l) => Some(&l.path) != self.gallery.current(),
             None => true,
@@ -783,7 +840,8 @@ impl App {
             .pick_file()
         {
             if let Some(parent) = path.parent() {
-                self.gallery = Gallery::with_sort(parent.to_path_buf(), self.config.sort_mode);
+                self.gallery =
+                    Gallery::with_settings(parent.to_path_buf(), self.config.sort_settings());
                 if let Some(pos) = self.gallery.files.iter().position(|p| p == &path) {
                     self.gallery.index = pos;
                 }
@@ -890,6 +948,13 @@ impl App {
                 self.confirm_delete = None;
                 self.perform_delete(ctx, path, permanent);
             }
+            return;
+        }
+
+        // 排序菜单打开时，Esc 只关闭菜单，不触发下层视图的退出动作
+        if self.sort_menu_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.sort_menu_open = false;
+            self.sort_submenu = SortSubmenu::None;
             return;
         }
 
@@ -1409,6 +1474,489 @@ impl App {
         self.image_info_line()
     }
 
+    // ───────────────────────────── 排序菜单 ─────────────────────────────
+
+    /// 应用排序菜单的选择并保存配置
+    fn apply_sort_action(&mut self, action: SortMenuAction, ctx: &Context) {
+        let mut settings = self.config.sort_settings();
+        match action {
+            SortMenuAction::Field(field) => {
+                settings.mode = SortMode::from_field_direction(field, settings.mode.direction());
+                self.sort_menu_open = false;
+                self.sort_submenu = SortSubmenu::None;
+            }
+            SortMenuAction::Direction(direction) => {
+                settings.mode = SortMode::from_field_direction(settings.mode.field(), direction);
+            }
+            SortMenuAction::Group(group) => {
+                settings.group_by = group;
+                self.sort_menu_open = false;
+                self.sort_submenu = SortSubmenu::None;
+            }
+            SortMenuAction::Folder(order) => {
+                settings.folder_order = order;
+                self.sort_menu_open = false;
+                self.sort_submenu = SortSubmenu::None;
+            }
+        }
+        if settings != self.config.sort_settings() {
+            self.config.sort_mode = settings.mode;
+            self.config.group_by = settings.group_by;
+            self.config.folder_order = settings.folder_order;
+            self.config.save();
+            self.gallery.set_sort_settings(settings);
+        }
+        ctx.request_repaint();
+    }
+
+    /// 绘制仅图标的排序按钮（嵌入标题行或单图视图右上角）
+    fn draw_sort_button(&mut self, ui: &mut Ui) {
+        let lang = self.lang;
+        let pal = self.pal;
+        let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 26.0), Sense::click());
+        let resp = resp
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(lang.tr(K::SortButton));
+
+        let open = self.sort_menu_open;
+        let painter = ui.painter();
+        if open || resp.hovered() {
+            painter.rect_filled(rect, 5.0, pal.hover);
+        }
+        if open {
+            painter.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, pal.accent));
+        }
+
+        // 排序图标：三条从长到短的横线
+        let color = if open || resp.hovered() {
+            pal.text
+        } else {
+            pal.muted
+        };
+        let cx = rect.center().x;
+        let cy = rect.center().y;
+        for (dy, len) in [(-5.0_f32, 14.0_f32), (0.0, 10.0), (5.0, 6.0)] {
+            painter.line_segment(
+                [pos2(cx - 7.0, cy + dy), pos2(cx - 7.0 + len, cy + dy)],
+                Stroke::new(1.7_f32, color),
+            );
+        }
+
+        self.sort_button_rect = rect;
+        if resp.clicked() {
+            self.sort_menu_open = !self.sort_menu_open;
+            self.sort_submenu = SortSubmenu::None;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// 绘制仅图标的设置按钮（与排序按钮成对出现在标题行 / 单图视图右上角）
+    fn draw_settings_button(&mut self, ui: &mut Ui) {
+        let lang = self.lang;
+        let pal = self.pal;
+        let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 26.0), Sense::click());
+        let resp = resp
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(lang.tr(K::HelpOtherPrefs));
+
+        let open = self.panel == Panel::Settings;
+        let painter = ui.painter();
+        if open || resp.hovered() {
+            painter.rect_filled(rect, 5.0, pal.hover);
+        }
+        if open {
+            painter.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, pal.accent));
+        }
+
+        // 齿轮图标：圆环 + 8 个齿 + 中心孔
+        let color = if open || resp.hovered() {
+            pal.text
+        } else {
+            pal.muted
+        };
+        let center = rect.center();
+        let gear_stroke = Stroke::new(1.8_f32, color);
+        for i in 0..8 {
+            let angle = i as f32 * std::f32::consts::TAU / 8.0;
+            let dir = vec2(angle.cos(), angle.sin());
+            painter.line_segment(
+                [center + dir * 5.6, center + dir * 8.4],
+                Stroke::new(2.0_f32, color),
+            );
+        }
+        painter.circle_stroke(center, 5.6, gear_stroke);
+        painter.circle_stroke(center, 2.0, Stroke::new(1.5_f32, color));
+
+        if resp.clicked() {
+            self.sort_menu_open = false;
+            self.sort_submenu = SortSubmenu::None;
+            self.toggle_panel(Panel::Settings);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// 绘制右上角排序菜单与二级菜单（分组依据 / 文件夹）
+    fn render_sort_popup(&mut self, ctx: &Context) {
+        if !self.sort_menu_open {
+            return;
+        }
+        let lang = self.lang;
+        let pal = self.pal;
+        let mode = self.config.sort_mode;
+        let cur_field = mode.field();
+        let cur_dir = mode.direction();
+        let cur_group = self.config.group_by;
+        let cur_folder = self.config.folder_order;
+        let screen = ctx.screen_rect();
+        let anchor = self.sort_button_rect;
+
+        const MENU_W: f32 = 324.0;
+        const CONTENT_W: f32 = 312.0;
+        let x = (anchor.right() - MENU_W).clamp(
+            screen.left() + 8.0,
+            (screen.right() - MENU_W - 8.0).max(screen.left() + 8.0),
+        );
+        let y = (anchor.bottom() + 5.0).min((screen.bottom() - 160.0).max(screen.top() + 8.0));
+        let max_scroll_h = (screen.bottom() - y - 20.0)
+            .max(140.0)
+            .min((screen.height() - 16.0).max(140.0));
+
+        // 菜单配色（深色主题贴近截图中的深灰浮层）
+        let is_light = pal.light;
+        let hover_bg = if is_light {
+            Color32::from_gray(229)
+        } else {
+            Color32::from_rgb(64, 64, 64)
+        };
+        let track_bg = if is_light {
+            Color32::from_gray(232)
+        } else {
+            Color32::from_rgb(32, 32, 32)
+        };
+        let active_bg = if is_light {
+            Color32::from_gray(214)
+        } else {
+            Color32::from_rgb(61, 61, 61)
+        };
+        let divider_color = if is_light {
+            Color32::from_gray(218)
+        } else {
+            Color32::from_rgb(74, 74, 74)
+        };
+        let active_stroke = if is_light {
+            Color32::from_gray(190)
+        } else {
+            Color32::from_rgb(92, 92, 92)
+        };
+        let normal_text = if is_light {
+            pal.text
+        } else {
+            Color32::from_gray(236)
+        };
+        let muted_text = pal.muted;
+
+        let open_sub = self.sort_submenu;
+        let mut action: Option<SortMenuAction> = None;
+        let mut toggle_sub: Option<SortSubmenu> = None;
+        let mut group_row = Rect::NOTHING;
+        let mut folder_row = Rect::NOTHING;
+
+        let area = Area::new(Id::new("sort_menu"))
+            .order(Order::Foreground)
+            .fixed_pos(pos2(x, y))
+            .default_size(vec2(MENU_W, max_scroll_h.min(580.0)))
+            .show(ctx, |ui| {
+                sort_menu_frame(&pal).show(ui, |ui| {
+                    ui.set_width(CONTENT_W);
+                    ScrollArea::vertical()
+                        .id_salt("sort_menu_scroll")
+                        .max_height(max_scroll_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.set_width(CONTENT_W);
+
+                            // 标题：排序方式
+                            ui.allocate_ui_with_layout(
+                                vec2(CONTENT_W, 30.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add_space(12.0);
+                                    ui.label(
+                                        RichText::new(lang.tr(K::SortMenuTitle))
+                                            .size(14.0)
+                                            .color(muted_text),
+                                    );
+                                },
+                            );
+
+                            // 排序字段
+                            for field in SORT_FIELDS {
+                                let resp = sort_menu_row(
+                                    ui,
+                                    CONTENT_W,
+                                    34.0,
+                                    sort_field_label(lang, field),
+                                    field == cur_field,
+                                    None,
+                                    false,
+                                    &pal,
+                                    hover_bg,
+                                    normal_text,
+                                    muted_text,
+                                );
+                                if resp.clicked() {
+                                    action = Some(SortMenuAction::Field(field));
+                                }
+                            }
+
+                            // 递增 / 递减
+                            ui.add_space(3.0);
+                            let (bar_rect, _) = ui.allocate_exact_size(
+                                vec2(CONTENT_W, 38.0),
+                                Sense::hover(),
+                            );
+                            let track = Rect::from_min_max(
+                                bar_rect.min + vec2(10.0, 4.0),
+                                bar_rect.max - vec2(10.0, 4.0),
+                            );
+                            {
+                                let painter = ui.painter();
+                                painter.rect_filled(track, 7.0, track_bg);
+                                painter.rect_stroke(
+                                    track,
+                                    7.0,
+                                    Stroke::new(1.0_f32, divider_color),
+                                );
+                            }
+                            let mid = track.center().x;
+                            let asc_rect = Rect::from_min_max(
+                                track.min,
+                                pos2(mid, track.max.y),
+                            );
+                            let desc_rect = Rect::from_min_max(
+                                pos2(mid, track.min.y),
+                                track.max,
+                            );
+                            for (rect, direction, label) in [
+                                (asc_rect, SortDirection::Ascending, lang.tr(K::SortAscending)),
+                                (
+                                    desc_rect,
+                                    SortDirection::Descending,
+                                    lang.tr(K::SortDescending),
+                                ),
+                            ] {
+                                let resp = ui
+                                    .interact(
+                                        rect,
+                                        ui.id().with(("sort_dir", direction == SortDirection::Descending)),
+                                        Sense::click(),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                let active = direction == cur_dir;
+                                let painter = ui.painter();
+                                if active {
+                                    painter.rect_filled(rect.shrink(1.5), 6.0, active_bg);
+                                    painter.rect_stroke(
+                                        rect.shrink(1.5),
+                                        6.0,
+                                        Stroke::new(1.0_f32, active_stroke),
+                                    );
+                                }
+                                let color = if active {
+                                    pal.text
+                                } else if resp.hovered() {
+                                    normal_text
+                                } else {
+                                    muted_text
+                                };
+                                painter.text(
+                                    rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    label,
+                                    FontId::proportional(14.0),
+                                    color,
+                                );
+                                if resp.clicked() {
+                                    action = Some(SortMenuAction::Direction(direction));
+                                }
+                            }
+
+                            // 分隔线
+                            ui.add_space(4.0);
+                            let (divider_rect, _) = ui.allocate_exact_size(
+                                vec2(CONTENT_W, 1.0),
+                                Sense::hover(),
+                            );
+                            ui.painter()
+                                .rect_filled(divider_rect, 0.0, divider_color);
+                            ui.add_space(4.0);
+
+                            // 分组依据（带二级菜单）
+                            let group_value = group_by_label(lang, cur_group);
+                            let resp = sort_menu_row(
+                                ui,
+                                CONTENT_W,
+                                36.0,
+                                lang.tr(K::SortGroupBy),
+                                false,
+                                Some(&group_value),
+                                true,
+                                &pal,
+                                hover_bg,
+                                normal_text,
+                                muted_text,
+                            );
+                            group_row = resp.rect;
+                            if resp.clicked() {
+                                toggle_sub = Some(if open_sub == SortSubmenu::Group {
+                                    SortSubmenu::None
+                                } else {
+                                    SortSubmenu::Group
+                                });
+                            }
+
+                            // 文件夹位置（带二级菜单）
+                            let folder_value = if cur_folder == FolderOrder::First {
+                                lang.tr(K::SortFoldersFirst)
+                            } else {
+                                lang.tr(K::SortFoldersLast)
+                            };
+                            let resp = sort_menu_row(
+                                ui,
+                                CONTENT_W,
+                                36.0,
+                                lang.tr(K::SortFolders),
+                                false,
+                                Some(folder_value),
+                                true,
+                                &pal,
+                                hover_bg,
+                                normal_text,
+                                muted_text,
+                            );
+                            folder_row = resp.rect;
+                            if resp.clicked() {
+                                toggle_sub = Some(if open_sub == SortSubmenu::Folder {
+                                    SortSubmenu::None
+                                } else {
+                                    SortSubmenu::Folder
+                                });
+                            }
+                        });
+                });
+            });
+        let main_rect = area.response.rect;
+
+        if let Some(sub) = toggle_sub {
+            self.sort_submenu = sub;
+        }
+        let open_sub = self.sort_submenu;
+        let mut submenu_rect = Rect::NOTHING;
+
+        if open_sub != SortSubmenu::None {
+            let row_rect = match open_sub {
+                SortSubmenu::Group => group_row,
+                SortSubmenu::Folder => folder_row,
+                SortSubmenu::None => Rect::NOTHING,
+            };
+            let sub_w = 198.0_f32;
+            let sub_content_w = sub_w - 12.0;
+            let item_count = match open_sub {
+                SortSubmenu::Group => SORT_GROUPS.len(),
+                SortSubmenu::Folder => 2,
+                SortSubmenu::None => 0,
+            };
+            let approx_h = item_count as f32 * 33.0 + 14.0;
+            let mut sx = main_rect.right() - 6.0;
+            if sx + sub_w > screen.right() - 8.0 {
+                sx = main_rect.left() - sub_w + 6.0;
+            }
+            let sy = row_rect.top().max(screen.top() + 8.0);
+            let sub_max_h = (screen.height() - 16.0).max(140.0);
+            let sub_default_h = (approx_h + 130.0).min(sub_max_h);
+            let sub_area = Area::new(Id::new("sort_submenu"))
+                .order(Order::Foreground)
+                .fixed_pos(pos2(sx, sy))
+                .default_size(vec2(sub_w, sub_default_h))
+                .show(ctx, |ui| {
+                    sort_menu_frame(&pal).show(ui, |ui| {
+                        ui.set_width(sub_content_w);
+                        ScrollArea::vertical()
+                            .id_salt("sort_submenu_scroll")
+                            .max_height(sub_max_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.set_width(sub_content_w);
+                                match open_sub {
+                                    SortSubmenu::Group => {
+                                        for group in SORT_GROUPS {
+                                            let label = group_by_label(lang, group);
+                                            let resp = sort_menu_row(
+                                                ui,
+                                                sub_content_w,
+                                                33.0,
+                                                &label,
+                                                group == cur_group,
+                                                None,
+                                                false,
+                                                &pal,
+                                                hover_bg,
+                                                normal_text,
+                                                muted_text,
+                                            );
+                                            if resp.clicked() {
+                                                action = Some(SortMenuAction::Group(group));
+                                            }
+                                        }
+                                    }
+                                    SortSubmenu::Folder => {
+                                        for (order, label) in [
+                                            (FolderOrder::First, lang.tr(K::SortFoldersFirst)),
+                                            (FolderOrder::Last, lang.tr(K::SortFoldersLast)),
+                                        ] {
+                                            let resp = sort_menu_row(
+                                                ui,
+                                                sub_content_w,
+                                                33.0,
+                                                label,
+                                                order == cur_folder,
+                                                None,
+                                                false,
+                                                &pal,
+                                                hover_bg,
+                                                normal_text,
+                                                muted_text,
+                                            );
+                                            if resp.clicked() {
+                                                action = Some(SortMenuAction::Folder(order));
+                                            }
+                                        }
+                                    }
+                                    SortSubmenu::None => {}
+                                }
+                            });
+                    });
+                });
+            submenu_rect = sub_area.response.rect;
+        }
+
+        let clicked_out = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer.interact_pos().is_some_and(|p| {
+                    !main_rect.contains(p)
+                        && !submenu_rect.contains(p)
+                        && !self.sort_button_rect.contains(p)
+                })
+        });
+
+        if let Some(act) = action {
+            self.apply_sort_action(act, ctx);
+        } else if clicked_out {
+            self.sort_menu_open = false;
+            self.sort_submenu = SortSubmenu::None;
+        }
+    }
+
     /// 渲染缩略图面板（`vertical` 为左右两侧时纵向排列）
     fn render_panel(&mut self, ui: &mut Ui, cc: &Context, vertical: bool) {
         let thumb_size = (self.config.panel_height - 8.0).clamp(40.0, 312.0);
@@ -1581,18 +2129,18 @@ impl App {
         self.wall_scroll_offset = offset;
     }
 
-    /// 渲染图片墙（默认视图）：响应式缩略图网格，滚动浏览，点击进入单图视图
+    /// 渲染图片墙（默认视图）：响应式缩略图网格，支持分组标题与子文件夹卡片
     fn render_wall(&mut self, ui: &mut Ui, cc: &Context) {
         let lang = self.lang;
         let pal = self.pal;
-        if self.gallery.files.is_empty() {
+        if self.gallery.files.is_empty() && self.gallery.folders.is_empty() {
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new(lang.tr(K::NoImages)).color(pal.muted));
             });
             return;
         }
 
-        // 顶部信息条
+        // 顶部标题行：左侧目录名与提示，右侧嵌入排序图标
         let dir_name = self
             .gallery
             .dir
@@ -1620,25 +2168,99 @@ impl App {
                     .color(pal.text),
             );
             ui.add_space(8.0);
-            ui.add(
-                Label::new(RichText::new(hint).small().color(pal.muted)).truncate(),
-            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(4.0);
+                self.draw_sort_button(ui);
+                ui.add_space(2.0);
+                self.draw_settings_button(ui);
+                ui.add_space(2.0);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(
+                        Label::new(RichText::new(&hint).small().color(pal.muted)).truncate(),
+                    );
+                });
+            });
         });
         ui.separator();
+
+        #[derive(Clone)]
+        enum WallSlot {
+            Header {
+                y: f32,
+                label: String,
+            },
+            Card {
+                y: f32,
+                col: usize,
+                wall_index: usize,
+            },
+        }
 
         let cell = self.config.wall_cell.clamp(90.0, 320.0);
         let label_h = 20.0;
         let gap = 12.0;
+        let group_header_h = 30.0;
         let crop = self.config.crop_thumbnails;
         let px_size = thumb_pixel_size(cell, cc.pixels_per_point());
         let avail_w = ui.available_width().max(cell + gap);
         let cols = (((avail_w + gap) / (cell + gap)).floor() as usize).max(1);
-        let rows = (n + cols - 1) / cols;
-        let total_h = rows as f32 * (cell + label_h + gap) + gap;
+        let grid_w = cols as f32 * (cell + gap) - gap;
+        let wall_len = self.gallery.wall_items().len();
+
+        // 先计算所有分组标题与卡片的纵向位置，再懒加载可见缩略图
+        let mut slots: Vec<WallSlot> = Vec::new();
+        let mut y = gap;
+        if self.gallery.active_group_by() != GroupBy::None && wall_len > 0 {
+            let items = self.gallery.wall_items();
+            let mut i = 0usize;
+            while i < wall_len {
+                let key = self.gallery.group_for(&items[i].path).unwrap_or_default();
+                let mut end = i + 1;
+                while end < wall_len
+                    && self.gallery.group_for(&items[end].path).as_deref()
+                        == Some(key.as_str())
+                {
+                    end += 1;
+                }
+                slots.push(WallSlot::Header {
+                    y,
+                    label: group_label(lang, &key),
+                });
+                y += group_header_h;
+                let group_len = end - i;
+                for k in 0..group_len {
+                    let row = k / cols;
+                    let col = k % cols;
+                    slots.push(WallSlot::Card {
+                        y: y + row as f32 * (cell + label_h + gap),
+                        col,
+                        wall_index: i + k,
+                    });
+                }
+                let rows = (group_len + cols - 1) / cols;
+                y += rows as f32 * (cell + label_h + gap);
+                i = end;
+            }
+        } else {
+            let rows = (wall_len + cols - 1) / cols;
+            for k in 0..wall_len {
+                let row = k / cols;
+                let col = k % cols;
+                slots.push(WallSlot::Card {
+                    y: y + row as f32 * (cell + label_h + gap),
+                    col,
+                    wall_index: k,
+                });
+            }
+            y += rows as f32 * (cell + label_h + gap);
+        }
+        let total_h = y;
+
         let current = self.gallery.index;
         let scroll_pending = self.wall_scroll_pending;
         let mut clicked: Option<usize> = None;
         let mut double_clicked = false;
+        let mut folder_clicked: Option<PathBuf> = None;
         let mut visible_idx: Vec<usize> = Vec::new();
         let mut preload_idx: Vec<usize> = Vec::new();
         let now = cc.input(|i| i.time);
@@ -1649,108 +2271,172 @@ impl App {
             .show(ui, |ui| {
                 let (content_rect, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), total_h), Sense::hover());
-                let grid_w = cols as f32 * (cell + gap) - gap;
                 let x0 = content_rect.min.x + ((content_rect.width() - grid_w) / 2.0).max(0.0);
-                let y0 = content_rect.min.y + gap;
+                let y0 = content_rect.min.y;
                 let clip = ui.clip_rect();
                 let preload_rect = clip.expand(PRELOAD_MARGIN_PX);
 
-                // 不克隆文件列表：直接借用 self.gallery.files，仅延迟处理点击
-                for i in 0..self.gallery.len() {
-                    let Some(file) = self.gallery.at(i) else {
-                        continue;
-                    };
-                    let row = i / cols;
-                    let col = i % cols;
-                    let card_min = pos2(
-                        x0 + col as f32 * (cell + gap),
-                        y0 + row as f32 * (cell + label_h + gap),
-                    );
-                    let card_rect = Rect::from_min_size(card_min, vec2(cell, cell + label_h));
-                    if i == current && scroll_pending {
-                        // 先滚动再跳过不可见项：目标图片可能正好在视口之外
-                        ui.scroll_to_rect(card_rect, Some(Align::Center));
-                    }
-                    if !clip.intersects(card_rect) {
-                        if preload_rect.intersects(card_rect) {
-                            preload_idx.push(i);
-                        }
-                        continue;
-                    }
-                    visible_idx.push(i);
+                let gallery = &self.gallery;
+                let thumbs = &mut self.thumbs;
+                let items = gallery.wall_items();
 
-                    let resp = ui.interact(card_rect, Id::new(("wall_item", i)), Sense::click());
-
-                    let painter = ui.painter();
-                    let img_box = Rect::from_min_size(card_min, Vec2::splat(cell));
-                    painter.rect_filled(img_box, 6.0, pal.card);
-
-                    if let Some(tex) = self.thumbs.get_mut(file, px_size) {
-                        let ts = tex.size_vec2();
-                        if ts.x > 0.0 && ts.y > 0.0 {
-                            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                            if crop {
-                                let s = (img_box.width() / ts.x).max(img_box.height() / ts.y);
-                                let dst = Rect::from_center_size(img_box.center(), ts * s);
-                                painter
-                                    .with_clip_rect(img_box.intersect(clip))
-                                    .image(tex.id(), dst, uv, Color32::WHITE);
-                            } else {
-                                let inner = img_box.shrink(4.0);
-                                let s = (inner.width() / ts.x).min(inner.height() / ts.y);
-                                let dst = Rect::from_center_size(inner.center(), ts * s);
-                                painter.image(tex.id(), dst, uv, Color32::WHITE);
+                for slot in &slots {
+                    match slot {
+                        WallSlot::Header { y, label } => {
+                            let header_rect = Rect::from_min_size(
+                                pos2(x0, y0 + *y),
+                                vec2(grid_w, group_header_h),
+                            );
+                            if clip.intersects(header_rect) {
+                                let painter = ui.painter();
+                                let bar = Rect::from_min_size(
+                                    pos2(header_rect.left() + 2.0, header_rect.center().y - 7.0),
+                                    vec2(3.0, 14.0),
+                                );
+                                painter.rect_filled(bar, 1.5, pal.accent);
+                                painter.text(
+                                    pos2(header_rect.left() + 12.0, header_rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    label,
+                                    FontId::proportional(14.5),
+                                    pal.text,
+                                );
                             }
                         }
-                    } else {
-                        painter.text(
-                            img_box.center(),
-                            Align2::CENTER_CENTER,
-                            "…",
-                            FontId::proportional(16.0),
-                            pal.muted,
-                        );
-                    }
+                        WallSlot::Card {
+                            y,
+                            col,
+                            wall_index,
+                        } => {
+                            let Some(entry) = items.get(*wall_index) else {
+                                continue;
+                            };
+                            let card_min = pos2(
+                                x0 + *col as f32 * (cell + gap),
+                                y0 + *y,
+                            );
+                            let card_rect =
+                                Rect::from_min_size(card_min, vec2(cell, cell + label_h));
+                            let selected = !entry.is_dir
+                                && entry.image_index == Some(current);
+                            if selected && scroll_pending {
+                                // 先滚动再跳过不可见项：目标图片可能正好在视口之外
+                                ui.scroll_to_rect(card_rect, Some(Align::Center));
+                            }
+                            if !clip.intersects(card_rect) {
+                                if preload_rect.intersects(card_rect) {
+                                    if let Some(di) = entry.image_index {
+                                        preload_idx.push(di);
+                                    }
+                                }
+                                continue;
+                            }
+                            if let Some(di) = entry.image_index {
+                                visible_idx.push(di);
+                            }
 
-                    // 选中/悬停边框
-                    if i == current {
-                        painter.rect_stroke(
-                            img_box,
-                            6.0,
-                            Stroke::new(2.0_f32, pal.accent),
-                        );
-                    } else if resp.hovered() {
-                        painter.rect_stroke(
-                            img_box,
-                            6.0,
-                            Stroke::new(1.5_f32, pal.muted),
-                        );
-                    }
+                            let resp = ui
+                                .interact(
+                                    card_rect,
+                                    Id::new(("wall_item", *wall_index)),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand);
 
-                    // 文件名（截断）
-                    let name = file
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    let max_chars = ((cell / 7.5).floor() as usize).max(6);
-                    let shown = truncate_name(&name, max_chars);
-                    painter.text(
-                        pos2(img_box.center().x, img_box.max.y + label_h * 0.5),
-                        Align2::CENTER_CENTER,
-                        shown,
-                        FontId::proportional(12.0),
-                        if i == current || resp.hovered() {
-                            pal.text
-                        } else {
-                            pal.muted
-                        },
-                    );
+                            let painter = ui.painter();
+                            let img_box = Rect::from_min_size(card_min, Vec2::splat(cell));
+                            painter.rect_filled(img_box, 6.0, pal.card);
 
-                    if resp.double_clicked() {
-                        clicked = Some(i);
-                        double_clicked = true;
-                    } else if resp.clicked() {
-                        clicked = Some(i);
+                            if entry.is_dir {
+                                paint_folder_tile(painter, img_box, &pal);
+                            } else if let Some(tex) = thumbs.get_mut(&entry.path, px_size) {
+                                let ts = tex.size_vec2();
+                                if ts.x > 0.0 && ts.y > 0.0 {
+                                    let uv = Rect::from_min_max(
+                                        pos2(0.0, 0.0),
+                                        pos2(1.0, 1.0),
+                                    );
+                                    if crop {
+                                        let s = (img_box.width() / ts.x)
+                                            .max(img_box.height() / ts.y);
+                                        let dst = Rect::from_center_size(
+                                            img_box.center(),
+                                            ts * s,
+                                        );
+                                        painter
+                                            .with_clip_rect(img_box.intersect(clip))
+                                            .image(tex.id(), dst, uv, Color32::WHITE);
+                                    } else {
+                                        let inner = img_box.shrink(4.0);
+                                        let s = (inner.width() / ts.x)
+                                            .min(inner.height() / ts.y);
+                                        let dst = Rect::from_center_size(
+                                            inner.center(),
+                                            ts * s,
+                                        );
+                                        painter.image(tex.id(), dst, uv, Color32::WHITE);
+                                    }
+                                }
+                            } else {
+                                painter.text(
+                                    img_box.center(),
+                                    Align2::CENTER_CENTER,
+                                    "…",
+                                    FontId::proportional(16.0),
+                                    pal.muted,
+                                );
+                            }
+
+                            // 选中/悬停边框
+                            if selected {
+                                painter.rect_stroke(
+                                    img_box,
+                                    6.0,
+                                    Stroke::new(2.0_f32, pal.accent),
+                                );
+                            } else if resp.hovered() {
+                                painter.rect_stroke(
+                                    img_box,
+                                    6.0,
+                                    Stroke::new(1.5_f32, pal.muted),
+                                );
+                            }
+
+                            // 文件名（截断）
+                            let name = entry
+                                .path
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            let max_chars = ((cell / 7.5).floor() as usize).max(6);
+                            let shown = truncate_name(&name, max_chars);
+                            painter.text(
+                                pos2(img_box.center().x, img_box.max.y + label_h * 0.5),
+                                Align2::CENTER_CENTER,
+                                shown,
+                                FontId::proportional(12.0),
+                                if selected || resp.hovered() {
+                                    pal.text
+                                } else {
+                                    pal.muted
+                                },
+                            );
+
+                            if resp.double_clicked() {
+                                if entry.is_dir {
+                                    folder_clicked = Some(entry.path.clone());
+                                } else if let Some(di) = entry.image_index {
+                                    clicked = Some(di);
+                                    double_clicked = true;
+                                }
+                            } else if resp.clicked() {
+                                if entry.is_dir {
+                                    folder_clicked = Some(entry.path.clone());
+                                } else if let Some(di) = entry.image_index {
+                                    clicked = Some(di);
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -1759,6 +2445,13 @@ impl App {
         }
         let scroll_off = scroll_out.state.offset;
         self.track_wall_scroll(scroll_off, now);
+
+        // 点击子文件夹：直接进入该目录
+        if let Some(dir) = folder_clicked {
+            self.open_directory(dir);
+            cc.request_repaint();
+            return;
+        }
 
         // 按滚动方向排序：向下滚动时优先加载下方即将进入视口的项，
         // 向上滚动时优先加载上方/靠前的项
@@ -2003,7 +2696,7 @@ impl App {
     /// 应用首选项草稿：保存配置、更新语言/主题/排序/缓存，需要时重新解码当前图片
     fn apply_settings(&mut self, ctx: &Context, close: bool) {
         let old_params = self.load_params();
-        let old_sort = self.gallery.sort_mode;
+        let old_sort = self.gallery.current_settings();
         let old_texture_options = self.thumb_texture_options();
         let old_thumb_threads = self.config.thumb_threads;
 
@@ -2032,8 +2725,8 @@ impl App {
             // 采样选项属于纹理创建参数，清掉旧缩略图让它们按新选项重建
             self.thumbs.clear();
         }
-        if old_sort != self.config.sort_mode {
-            self.gallery.set_sort_mode(self.config.sort_mode);
+        if old_sort != self.config.sort_settings() {
+            self.gallery.set_sort_settings(self.config.sort_settings());
         }
 
         let new_params = self.load_params();
@@ -2219,6 +2912,32 @@ impl eframe::App for App {
                 }
             });
 
+        // 右上角排序入口：图片墙嵌入标题行，单图视图以图标停靠在右上角
+        if self.fullscreen {
+            self.sort_menu_open = false;
+            self.sort_submenu = SortSubmenu::None;
+            self.sort_button_rect = Rect::NOTHING;
+        } else if self.view == View::Gallery {
+            let anchor = pos2(
+                self.viewport_rect.right() - 8.0,
+                self.viewport_rect.top() + 8.0,
+            );
+            Area::new(Id::new("sort_button_area"))
+                .order(Order::Foreground)
+                .pivot(Align2::RIGHT_TOP)
+                .fixed_pos(anchor)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        self.draw_settings_button(ui);
+                        ui.add_space(2.0);
+                        self.draw_sort_button(ui);
+                    });
+                });
+        }
+
+        // 排序下拉菜单（在按钮之后绘制，保证显示在最上层）
+        self.render_sort_popup(ctx);
+
         // 把本帧各视图的缩略图请求提交给后台线程池：可见项优先，其次是延迟后的预加载项；
         // 没有视图在请求缩略图时取消尚未开始的任务
         if self.thumb_wants.is_empty() {
@@ -2388,6 +3107,181 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
     }
+}
+
+/// 排序字段的界面名称
+fn sort_field_label(lang: Lang, field: SortField) -> &'static str {
+    match field {
+        SortField::Name => lang.tr(K::SortName),
+        SortField::Modified => lang.tr(K::SortModified),
+        SortField::Type => lang.tr(K::SortType),
+        SortField::Size => lang.tr(K::SortSize),
+        SortField::Created => lang.tr(K::SortCreated),
+        SortField::Extension => lang.tr(K::SortExtension),
+        SortField::Attributes => lang.tr(K::SortAttributes),
+        SortField::Dimensions => lang.tr(K::SortDimensions),
+        SortField::Duration => lang.tr(K::SortDuration),
+    }
+}
+
+/// “分组依据”当前值文本
+fn group_by_label(lang: Lang, group: GroupBy) -> String {
+    match group {
+        GroupBy::None => lang.tr(K::SortGroupNone).to_string(),
+        GroupBy::Name => lang.tr(K::SortName).to_string(),
+        GroupBy::Modified => lang.tr(K::SortModified).to_string(),
+        GroupBy::Type => lang.tr(K::SortType).to_string(),
+        GroupBy::Size => lang.tr(K::SortSize).to_string(),
+        GroupBy::Created => lang.tr(K::SortCreated).to_string(),
+        GroupBy::Extension => lang.tr(K::SortExtension).to_string(),
+        GroupBy::Attributes => lang.tr(K::SortAttributes).to_string(),
+        GroupBy::Dimensions => lang.tr(K::SortDimensions).to_string(),
+        GroupBy::Duration => lang.tr(K::SortDuration).to_string(),
+    }
+}
+
+/// 把画廊返回的分组键转换为当前语言的分组标题
+fn group_label(lang: Lang, key: &str) -> String {
+    match key {
+        "date_today" => lang.tr(K::GroupDateToday).to_string(),
+        "date_yesterday" => lang.tr(K::GroupDateYesterday).to_string(),
+        "date_week" => lang.tr(K::GroupDateThisWeek).to_string(),
+        "date_month" => lang.tr(K::GroupDateThisMonth).to_string(),
+        "date_earlier" => lang.tr(K::GroupDateEarlier).to_string(),
+        "size_0" => lang.tr(K::GroupSize0).to_string(),
+        "size_1" => lang.tr(K::GroupSize1).to_string(),
+        "size_2" => lang.tr(K::GroupSize2).to_string(),
+        "size_3" => lang.tr(K::GroupSize3).to_string(),
+        "size_4" => lang.tr(K::GroupSize4).to_string(),
+        "attr_normal" => lang.tr(K::GroupAttrNormal).to_string(),
+        "attr_readonly" => lang.tr(K::GroupAttrReadOnly).to_string(),
+        "attr_hidden" => lang.tr(K::GroupAttrHidden).to_string(),
+        "attr_system" => lang.tr(K::GroupAttrSystem).to_string(),
+        "dim_unknown" => lang.tr(K::GroupDimUnknown).to_string(),
+        "dim_lt1" => lang.tr(K::GroupDimLt1).to_string(),
+        "dim_1_4" => lang.tr(K::GroupDim1to4).to_string(),
+        "dim_4_16" => lang.tr(K::GroupDim4to16).to_string(),
+        "dim_gt16" => lang.tr(K::GroupDimGt16).to_string(),
+        "dur_static" => lang.tr(K::GroupDurStatic).to_string(),
+        "dur_lt5" => lang.tr(K::GroupDurLt5).to_string(),
+        "dur_5_30" => lang.tr(K::GroupDur5to30).to_string(),
+        "dur_gt30" => lang.tr(K::GroupDurGt30).to_string(),
+        "ext_none" => lang.tr(K::GroupOther).to_string(),
+        "folder" => lang.tr(K::SortFolders).to_string(),
+        k if k.starts_with('.') => k.to_string(),
+        k => k.to_ascii_uppercase(),
+    }
+}
+
+/// 排序浮层菜单的统一外框
+fn sort_menu_frame(pal: &Palette) -> Frame {
+    let (bg, border, shadow_alpha) = if pal.light {
+        (
+            Color32::from_gray(249),
+            Color32::from_gray(206),
+            70,
+        )
+    } else {
+        (
+            Color32::from_rgb(43, 43, 43),
+            Color32::from_rgb(72, 72, 72),
+            120,
+        )
+    };
+    Frame::none()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .rounding(Rounding::same(10.0))
+        .shadow(Shadow {
+            offset: vec2(0.0, 4.0),
+            blur: 18.0,
+            spread: 0.0,
+            color: Color32::from_black_alpha(shadow_alpha),
+        })
+        .inner_margin(Margin::same(6.0))
+}
+
+/// 排序菜单中的一行（可带选中勾、右侧值和子菜单箭头）
+#[allow(clippy::too_many_arguments)]
+fn sort_menu_row(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    text: &str,
+    selected: bool,
+    right_text: Option<&str>,
+    chevron: bool,
+    pal: &Palette,
+    hover_bg: Color32,
+    normal_text: Color32,
+    muted_text: Color32,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 6.0, hover_bg);
+    }
+    let painter = ui.painter();
+    let cy = rect.center().y;
+    if selected {
+        let check = vec![
+            pos2(rect.left() + 8.0, cy),
+            pos2(rect.left() + 12.0, cy + 4.5),
+            pos2(rect.left() + 20.0, cy - 5.0),
+        ];
+        painter.add(Shape::line(check, Stroke::new(2.0_f32, pal.accent)));
+    }
+    painter.text(
+        pos2(rect.left() + 30.0, cy),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(15.0),
+        if selected { pal.text } else { normal_text },
+    );
+    let mut right_x = rect.right() - 10.0;
+    if chevron {
+        let cx = rect.right() - 13.0;
+        let pts = vec![
+            pos2(cx - 2.5, cy - 5.0),
+            pos2(cx + 2.5, cy),
+            pos2(cx - 2.5, cy + 5.0),
+        ];
+        painter.add(Shape::line(pts, Stroke::new(1.5_f32, muted_text)));
+        right_x = rect.right() - 27.0;
+    }
+    if let Some(value) = right_text {
+        painter.text(
+            pos2(right_x, cy),
+            Align2::RIGHT_CENTER,
+            value,
+            FontId::proportional(13.5),
+            muted_text,
+        );
+    }
+    resp
+}
+
+/// 图片墙中的子文件夹卡片图标
+fn paint_folder_tile(painter: &Painter, img_box: Rect, pal: &Palette) {
+    let s = img_box.width().min(img_box.height());
+    let w = (s * 0.46).clamp(46.0, 84.0);
+    let h = w * 0.72;
+    let body = Rect::from_center_size(
+        img_box.center() + vec2(0.0, h * 0.08),
+        vec2(w, h),
+    );
+    let tab = Rect::from_min_size(
+        pos2(body.left() + w * 0.08, body.top() - h * 0.16),
+        vec2(w * 0.38, h * 0.20),
+    );
+    painter.rect_filled(tab, 2.5, pal.folder_stroke);
+    painter.rect_filled(body, 4.0, pal.folder);
+    painter.rect_stroke(body, 4.0, Stroke::new(1.0_f32, pal.folder_stroke));
+    let shine = Rect::from_min_size(
+        pos2(body.left() + w * 0.10, body.top() + h * 0.18),
+        vec2(w * 0.55, 2.0),
+    );
+    painter.rect_filled(shine, 1.0, pal.folder_open);
 }
 
 /// 按滚动方向排列缩略图索引（索引升序对应画布中从上到下 / 从左到右，

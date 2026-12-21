@@ -3,7 +3,9 @@
 //! 窗口只编辑 `SettingsUi::draft`（配置副本）：点击「确定」或「应用」才提交给 `App`，
 //! 「取消」/标题栏关闭按钮直接丢弃草稿。
 
-use crate::config::{Config, NavMode, PanelPosition, ScaleFilter, SortMode, ThemeMode};
+use crate::config::{
+    Config, NavMode, PanelPosition, ScaleFilter, SortDirection, SortField, SortMode, ThemeMode,
+};
 use crate::i18n::{K, Lang};
 use crate::shortcuts::{self, Action, Binding, Conflict, ACTIONS};
 use crate::theme::Palette;
@@ -525,16 +527,39 @@ fn general_page(ui: &mut Ui, lang: Lang, pal: &Palette, draft: &mut Config) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(lang.tr(K::PrefSortMode));
-            let options = [
-                (SortMode::NameAsc, lang.tr(K::PrefSortNameAsc)),
-                (SortMode::NameDesc, lang.tr(K::PrefSortNameDesc)),
-                (SortMode::Newest, lang.tr(K::PrefSortNewest)),
-                (SortMode::Oldest, lang.tr(K::PrefSortOldest)),
-                (SortMode::Largest, lang.tr(K::PrefSortLargest)),
-                (SortMode::Smallest, lang.tr(K::PrefSortSmallest)),
+            let fields = [
+                (SortField::Name, lang.tr(K::SortName)),
+                (SortField::Modified, lang.tr(K::SortModified)),
+                (SortField::Type, lang.tr(K::SortType)),
+                (SortField::Size, lang.tr(K::SortSize)),
+                (SortField::Created, lang.tr(K::SortCreated)),
+                (SortField::Extension, lang.tr(K::SortExtension)),
+                (SortField::Attributes, lang.tr(K::SortAttributes)),
+                (SortField::Dimensions, lang.tr(K::SortDimensions)),
+                (SortField::Duration, lang.tr(K::SortDuration)),
             ];
-            if let Some(v) = combo(ui, "pref_sort", draft.sort_mode, &options, 220.0) {
-                draft.sort_mode = v;
+            if let Some(field) = combo(
+                ui,
+                "pref_sort_field",
+                draft.sort_mode.field(),
+                &fields,
+                150.0,
+            ) {
+                draft.sort_mode = SortMode::from_field_direction(field, draft.sort_mode.direction());
+            }
+            let directions = [
+                (SortDirection::Ascending, lang.tr(K::SortAscending)),
+                (SortDirection::Descending, lang.tr(K::SortDescending)),
+            ];
+            if let Some(direction) = combo(
+                ui,
+                "pref_sort_direction",
+                draft.sort_mode.direction(),
+                &directions,
+                110.0,
+            ) {
+                draft.sort_mode =
+                    SortMode::from_field_direction(draft.sort_mode.field(), direction);
             }
         });
     });

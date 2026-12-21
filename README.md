@@ -12,7 +12,7 @@ Current version: **0.4.0**.
 - **Multi-language UI** — 简体中文, English, Deutsch, Русский. Follow the system language or pin one in Preferences; the whole interface (panels, help, sidebar, preferences, status messages) updates immediately on Apply, with English as fallback.
 - **Two views** — a responsive thumbnail wall (default) and a single-image view. `Enter` toggles between them, `Esc` returns to the wall.
 - **Windows Explorer-style directory tree** in the left sidebar (`[`): fixed drive roots, expand/collapse arrows, hierarchy guide lines, current folder highlighted and auto-revealed, plus Quick Access shortcuts. Subfolders are loaded lazily.
-- **Folder navigation & sorting** — choose what happens at the first/last image (stop, loop in the current folder, or jump to the next/previous folder that contains images) and sort by name, modification time, or file size.
+- **Folder navigation & sorting** — choose what happens at the first/last image (stop, loop in the current folder, or jump to the next/previous folder that contains images). A **Sort** menu in the top-right corner sorts by name, date modified, type, size, date created, extension, attributes, dimensions, or duration, with ascending/descending order, nine grouping modes, and folders before/after files; subfolders appear as cards on the thumbnail wall.
 - **Fast decoding** — JPEGs are decoded at reduced resolution with zune-jpeg's scaled IDCT, so a 6000×4000 photo is only decoded at the size you actually see.
 - **Smart thumbnails (qimgv-style)** — a background worker pool generates thumbnails in parallel with visible items first, scroll-direction aware ordering and delayed off-screen preloading; thumbnails are saved to a disk cache (PNG with source mtime/size validation) so reopening a folder loads them directly instead of regenerating, and the in-memory texture cache is LRU-bounded.
 - **Scaling & zoom quality** — nearest-neighbor / bilinear / bicubic / Lanczos3 resampling, smooth upscaling, mipmaps for smooth downscaling, and relative or absolute zoom steps.
@@ -142,6 +142,8 @@ Settings are stored as JSON in the platform config directory — for example `%A
   "language": "",
   "nav_mode": "loop",
   "sort_mode": "name_asc",
+  "group_by": "none",
+  "folder_order": "first",
   "slideshow_loop": true,
   "panel_position": "bottom",
   "crop_thumbnails": false,
@@ -175,7 +177,9 @@ Settings are stored as JSON in the platform config directory — for example `%A
 - `show_panel` — show the thumbnail strip.
 - `language` — `""` follows the system language, or `zh-CN`, `en-US`, `de-DE`, `ru-RU`; unknown codes fall back to the system language.
 - `nav_mode` — `stop`, `loop`, or `next_folder` at the first/last image.
-- `sort_mode` — `name_asc`, `name_desc`, `newest`, `oldest`, `largest`, `smallest`.
+- `sort_mode` — sort field and direction: `name_asc`, `name_desc`, `newest`, `oldest`, `largest`, `smallest`, plus `type_asc` / `type_desc`, `created_asc` / `created_desc`, `extension_asc` / `extension_desc`, `attributes_asc` / `attributes_desc`, `dimensions_asc` / `dimensions_desc`, `duration_asc` / `duration_desc`.
+- `group_by` — wall grouping: `none` or `name`, `modified`, `type`, `size`, `created`, `extension`, `attributes`, `dimensions`, `duration`.
+- `folder_order` — subfolder placement: `first` (before files) or `last` (after files).
 - `slideshow_loop`, `panel_position` (`bottom` / `top` / `left` / `right`), `crop_thumbnails`, `wall_cell` (90–320), `window_title_info`, `fullscreen_info_bar`, `show_status_bar` — general UI behavior.
 - `theme` (`dark` / `light`), `accent_color` (RGB), `checkerboard`, `ui_scale` (0.8–1.5).
 - `scale_filter` (`nearest` / `bilinear` / `bicubic` / `lanczos3`), `smooth_upscaling`, `mipmaps`, `zoom_step` (0.05–1.0), `zoom_absolute`.
@@ -225,7 +229,7 @@ The gains come from scaled JPEG decoding, EXIF orientation applied directly to R
 cargo test
 ```
 
-Thirty-one unit tests cover extension scanning, natural sorting by name/time/size, sibling-folder lookup, decode scale selection and dimensions, alpha handling, EXIF orientation, sidebar roots, config defaults/migration/clamping, language detection/placeholders, and shortcut parsing/validation/conflict cleanup.
+Forty-seven unit tests cover extension scanning, sorting by name/time/size/type/extension/dimensions/duration, grouping, folder ordering, sibling-folder lookup, decode scale selection and dimensions, alpha handling, EXIF orientation, sidebar roots, config defaults/migration/clamping, language detection/placeholders, and shortcut parsing/validation/conflict cleanup.
 
 ## License
 

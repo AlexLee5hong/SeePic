@@ -21,7 +21,81 @@ impl Default for NavMode {
     }
 }
 
-/// 默认排序模式
+/// 排序字段（与递增/递减组合成完整的排序方式）
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum SortField {
+    Name,
+    Modified,
+    Type,
+    Size,
+    Created,
+    Extension,
+    Attributes,
+    Dimensions,
+    Duration,
+}
+
+impl Default for SortField {
+    fn default() -> Self {
+        Self::Name
+    }
+}
+
+/// 排序方向
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+impl Default for SortDirection {
+    fn default() -> Self {
+        Self::Ascending
+    }
+}
+
+/// 分组依据（None 表示不分组）
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupBy {
+    None,
+    Name,
+    Modified,
+    Type,
+    Size,
+    Created,
+    Extension,
+    Attributes,
+    Dimensions,
+    Duration,
+}
+
+impl Default for GroupBy {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+/// 文件夹相对图片文件的排列位置
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderOrder {
+    /// 排在文件前面
+    First,
+    /// 排在文件后面
+    Last,
+}
+
+impl Default for FolderOrder {
+    fn default() -> Self {
+        Self::First
+    }
+}
+
+/// 排序模式（字段 + 方向）
+///
+/// 保留旧版配置中的 `name_asc` / `newest` / `largest` 等名称，以兼容旧 `config.json`。
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum SortMode {
@@ -31,12 +105,96 @@ pub enum SortMode {
     Oldest,
     Largest,
     Smallest,
+    TypeAsc,
+    TypeDesc,
+    CreatedAsc,
+    CreatedDesc,
+    ExtensionAsc,
+    ExtensionDesc,
+    AttributesAsc,
+    AttributesDesc,
+    DimensionsAsc,
+    DimensionsDesc,
+    DurationAsc,
+    DurationDesc,
 }
 
 impl Default for SortMode {
     fn default() -> Self {
         Self::NameAsc
     }
+}
+
+impl SortMode {
+    pub fn field(self) -> SortField {
+        match self {
+            Self::NameAsc | Self::NameDesc => SortField::Name,
+            Self::Newest | Self::Oldest => SortField::Modified,
+            Self::Largest | Self::Smallest => SortField::Size,
+            Self::TypeAsc | Self::TypeDesc => SortField::Type,
+            Self::CreatedAsc | Self::CreatedDesc => SortField::Created,
+            Self::ExtensionAsc | Self::ExtensionDesc => SortField::Extension,
+            Self::AttributesAsc | Self::AttributesDesc => SortField::Attributes,
+            Self::DimensionsAsc | Self::DimensionsDesc => SortField::Dimensions,
+            Self::DurationAsc | Self::DurationDesc => SortField::Duration,
+        }
+    }
+
+    pub fn direction(self) -> SortDirection {
+        match self {
+            Self::NameAsc
+            | Self::Oldest
+            | Self::Smallest
+            | Self::TypeAsc
+            | Self::CreatedAsc
+            | Self::ExtensionAsc
+            | Self::AttributesAsc
+            | Self::DimensionsAsc
+            | Self::DurationAsc => SortDirection::Ascending,
+            Self::NameDesc
+            | Self::Newest
+            | Self::Largest
+            | Self::TypeDesc
+            | Self::CreatedDesc
+            | Self::ExtensionDesc
+            | Self::AttributesDesc
+            | Self::DimensionsDesc
+            | Self::DurationDesc => SortDirection::Descending,
+        }
+    }
+
+    pub fn from_field_direction(field: SortField, direction: SortDirection) -> Self {
+        match (field, direction) {
+            (SortField::Name, SortDirection::Ascending) => Self::NameAsc,
+            (SortField::Name, SortDirection::Descending) => Self::NameDesc,
+            // 修改日期：递增 = 最早优先，递减 = 最新优先
+            (SortField::Modified, SortDirection::Ascending) => Self::Oldest,
+            (SortField::Modified, SortDirection::Descending) => Self::Newest,
+            (SortField::Type, SortDirection::Ascending) => Self::TypeAsc,
+            (SortField::Type, SortDirection::Descending) => Self::TypeDesc,
+            // 大小：递增 = 最小优先，递减 = 最大优先
+            (SortField::Size, SortDirection::Ascending) => Self::Smallest,
+            (SortField::Size, SortDirection::Descending) => Self::Largest,
+            (SortField::Created, SortDirection::Ascending) => Self::CreatedAsc,
+            (SortField::Created, SortDirection::Descending) => Self::CreatedDesc,
+            (SortField::Extension, SortDirection::Ascending) => Self::ExtensionAsc,
+            (SortField::Extension, SortDirection::Descending) => Self::ExtensionDesc,
+            (SortField::Attributes, SortDirection::Ascending) => Self::AttributesAsc,
+            (SortField::Attributes, SortDirection::Descending) => Self::AttributesDesc,
+            (SortField::Dimensions, SortDirection::Ascending) => Self::DimensionsAsc,
+            (SortField::Dimensions, SortDirection::Descending) => Self::DimensionsDesc,
+            (SortField::Duration, SortDirection::Ascending) => Self::DurationAsc,
+            (SortField::Duration, SortDirection::Descending) => Self::DurationDesc,
+        }
+    }
+}
+
+/// 当前目录的完整排序设置（排序字段/方向 + 分组 + 文件夹位置）
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct SortSettings {
+    pub mode: SortMode,
+    pub group_by: GroupBy,
+    pub folder_order: FolderOrder,
 }
 
 /// 缩略图面板位置
@@ -107,6 +265,10 @@ pub struct Config {
     pub nav_mode: NavMode,
     /// 默认排序模式
     pub sort_mode: SortMode,
+    /// 图片墙分组依据
+    pub group_by: GroupBy,
+    /// 文件夹排在图片前面或后面
+    pub folder_order: FolderOrder,
     /// 幻灯片是否循环
     pub slideshow_loop: bool,
     /// 缩略图面板位置
@@ -187,6 +349,8 @@ impl Default for Config {
             language: String::new(),
             nav_mode: NavMode::Loop,
             sort_mode: SortMode::NameAsc,
+            group_by: GroupBy::None,
+            folder_order: FolderOrder::First,
             slideshow_loop: true,
             panel_position: PanelPosition::Bottom,
             crop_thumbnails: false,
@@ -264,6 +428,15 @@ impl Config {
         }
     }
 
+    /// 当前配置对应的完整排序设置
+    pub fn sort_settings(&self) -> SortSettings {
+        SortSettings {
+            mode: self.sort_mode,
+            group_by: self.group_by,
+            folder_order: self.folder_order,
+        }
+    }
+
     /// 展开 `~` 为用户主目录
     pub fn resolve_dest(&self, i: usize) -> Option<PathBuf> {
         expand_tilde(self.destinations.get(i)?)
@@ -336,6 +509,8 @@ mod tests {
         assert_eq!(config.destinations.len(), 9);
         assert_eq!(config.theme, ThemeMode::Dark);
         assert_eq!(config.nav_mode, NavMode::Loop);
+        assert_eq!(config.group_by, GroupBy::None);
+        assert_eq!(config.folder_order, FolderOrder::First);
         assert_eq!(config.scale_filter, ScaleFilter::Bicubic);
         assert!(config.confirm_trash);
         assert!(config.confirm_delete);
@@ -410,5 +585,55 @@ mod tests {
         let json = serde_json::to_string(&config).unwrap();
         let back: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(back, config);
+    }
+
+    #[test]
+    fn legacy_sort_mode_maps_to_fields_and_directions() {
+        assert_eq!(SortMode::NameAsc.field(), SortField::Name);
+        assert_eq!(SortMode::NameDesc.direction(), SortDirection::Descending);
+        assert_eq!(SortMode::Newest.field(), SortField::Modified);
+        assert_eq!(SortMode::Newest.direction(), SortDirection::Descending);
+        assert_eq!(SortMode::Oldest.direction(), SortDirection::Ascending);
+        assert_eq!(SortMode::Largest.field(), SortField::Size);
+        assert_eq!(SortMode::Largest.direction(), SortDirection::Descending);
+        assert_eq!(SortMode::Smallest.direction(), SortDirection::Ascending);
+        for field in [
+            SortField::Name,
+            SortField::Modified,
+            SortField::Type,
+            SortField::Size,
+            SortField::Created,
+            SortField::Extension,
+            SortField::Attributes,
+            SortField::Dimensions,
+            SortField::Duration,
+        ] {
+            for direction in [SortDirection::Ascending, SortDirection::Descending] {
+                let mode = SortMode::from_field_direction(field, direction);
+                assert_eq!(mode.field(), field);
+                assert_eq!(mode.direction(), direction);
+            }
+        }
+    }
+
+    #[test]
+    fn sorting_and_grouping_settings_round_trip() {
+        let config = Config {
+            sort_mode: SortMode::DimensionsDesc,
+            group_by: GroupBy::Type,
+            folder_order: FolderOrder::Last,
+            ..Config::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.sort_mode, SortMode::DimensionsDesc);
+        assert_eq!(back.group_by, GroupBy::Type);
+        assert_eq!(back.folder_order, FolderOrder::Last);
+        // 旧版 sort_mode 名称仍可读取
+        let legacy: Config =
+            serde_json::from_str(r#"{"sort_mode":"largest","group_by":"size"}"#).unwrap();
+        assert_eq!(legacy.sort_mode, SortMode::Largest);
+        assert_eq!(legacy.group_by, GroupBy::Size);
+        assert_eq!(legacy.folder_order, FolderOrder::First);
     }
 }
