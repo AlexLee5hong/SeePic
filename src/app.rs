@@ -63,6 +63,14 @@ struct WallBand {
     base: HashSet<PathBuf>,
 }
 
+/// 图片墙中可见图片卡片的屏幕矩形与对应图片索引（用于在绘制前识别双击卡片）
+#[derive(Clone, Debug)]
+struct WallImageHit {
+    rect: Rect,
+    path: PathBuf,
+    image_index: usize,
+}
+
 /// 排序菜单当前展开的子菜单
 #[derive(PartialEq, Clone, Copy, Debug)]
 enum SortSubmenu {
@@ -193,6 +201,8 @@ pub struct App {
     settings_ui: SettingsUi,
     /// 待确认的删除操作：(是否永久删除, 目标文件列表)
     confirm_delete: Option<(bool, Vec<PathBuf>)>,
+    /// 上次发送给窗口的全屏状态（仅在变化时发送命令，避免每帧请求重绘与切换全屏）
+    last_sent_fullscreen: Option<bool>,
     /// 上次发送给窗口标题栏的文本（仅在变化时发送命令）
     last_title: String,
     /// 右上角排序菜单是否展开
@@ -215,6 +225,8 @@ pub struct App {
     wall_selection_anchor: Option<PathBuf>,
     /// 图片墙空白处框选状态
     wall_band: Option<WallBand>,
+    /// 上一帧渲染出的可见图片卡片命中区域（最新一帧的布局，用于提前识别双击）
+    wall_image_hits: Vec<WallImageHit>,
 }
 
 impl App {
@@ -301,6 +313,7 @@ impl App {
             dir_watch_at: 0.0,
             settings_ui: SettingsUi::default(),
             confirm_delete: None,
+            last_sent_fullscreen: Some(false),
             last_title: String::new(),
             sort_menu_open: false,
             sort_submenu: SortSubmenu::None,
@@ -312,6 +325,7 @@ impl App {
             wall_selection: HashSet::new(),
             wall_selection_anchor: None,
             wall_band: None,
+            wall_image_hits: Vec::new(),
         };
         app.last_title = app.window_title();
         app
@@ -618,6 +632,7 @@ impl App {
         self.wall_scroll_pending = false;
         self.sort_menu_open = false;
         self.sort_submenu = SortSubmenu::None;
+        self.wall_image_hits.clear();
         self.reset_thumb_scroll();
     }
 
@@ -695,6 +710,7 @@ impl App {
         self.pan = Vec2::ZERO;
         self.fit_mode = FitMode::Window;
         self.wall_scroll_pending = true;
+        self.wall_image_hits.clear();
         self.reset_thumb_scroll();
         if was_gallery {
             self.load_current(cc);
@@ -1868,6 +1884,51 @@ impl App {
         }
     }
 
+    /// 在图片墙中双击图片卡片时，提前在绘制本帧前切到全屏单图视图。
+    /// 这样双击当帧就直接绘制目标图片（而不是先画出旧图片墙、下一帧再切换），
+    /// 避免进入全屏看图时出现画面闪动。
+    fn handle_wall_image_double_click(&mut self, ctx: &Context) -> bool {
+        if self.view != View::Wall
+            || self.internal_drag.is_some()
+            || self.panel != Panel::None
+            || self.resize_open
+            || self.confirm_delete.is_some()
+            || self.sort_menu_open
+        {
+            return false;
+        }
+        let Some(pointer) = ctx.input(|i| {
+            if i.pointer.button_double_clicked(PointerButton::Primary) {
+                i.pointer.interact_pos()
+            } else {
+                None
+            }
+        }) else {
+            return false;
+        };
+        let Some(hit) = self
+            .wall_image_hits
+            .iter()
+            .rev()
+            .find(|hit| hit.rect.contains(pointer))
+            .cloned()
+        else {
+            return false;
+        };
+        // 卡片可能来自上一帧的布局：确认该索引/路径仍然对应当前目录中的同一张图片
+        if self.gallery.at(hit.image_index).map(|p| p == &hit.path) != Some(true) {
+            return false;
+        }
+        self.select_only_wall(&hit.path);
+        self.gallery.goto(hit.image_index);
+        self.wall_band = None;
+        self.hovered_prefetch = None;
+        self.open_single(ctx);
+        self.fullscreen = true;
+        ctx.request_repaint();
+        true
+    }
+
     /// 将屏幕坐标矩形转换为原图像素坐标矩形
     fn screen_rect_to_pixel_rect(&self, screen_rect: Rect) -> Option<Rect> {
         let loaded = self.loaded.as_ref()?;
@@ -2619,6 +2680,7 @@ impl App {
         let pal = self.pal;
         if self.gallery.files.is_empty() && self.gallery.folders.is_empty() {
             self.wall_band = None;
+            self.wall_image_hits.clear();
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new(lang.tr(K::NoImages)).color(pal.muted));
             });
@@ -2720,6 +2782,7 @@ impl App {
         let modifiers = cc.input(|i| i.modifiers);
         let mut visible_idx: Vec<usize> = Vec::new();
         let mut preload_idx: Vec<usize> = Vec::new();
+        let mut image_hits: Vec<WallImageHit> = Vec::new();
         let now = cc.input(|i| i.time);
 
         let scroll_out = ScrollArea::vertical()
@@ -2784,6 +2847,13 @@ impl App {
                             }
                             if let Some(di) = entry.image_index {
                                 visible_idx.push(di);
+                                if !entry.is_dir {
+                                    image_hits.push(WallImageHit {
+                                        rect: card_rect,
+                                        path: entry.path.clone(),
+                                        image_index: di,
+                                    });
+                                }
                             }
                             let is_drop_target = entry.is_dir
                                 && drag_items.as_ref().is_some_and(|items| {
@@ -3011,6 +3081,7 @@ impl App {
                 }
             });
         self.wall_band = band;
+        self.wall_image_hits = image_hits;
         if let Some(sel) = band_selection {
             if sel != self.wall_selection {
                 self.wall_selection = sel;
@@ -3600,7 +3671,11 @@ impl eframe::App for App {
         // 处理输入事件
         self.handle_key_events(ctx);
         self.handle_scroll(ctx);
-        self.handle_pointer(ctx);
+        // 图片墙双击图片：先切到全屏单图（在绘制图片墙之前切换，避免首帧画出旧视图）
+        let opened_from_wall = self.handle_wall_image_double_click(ctx);
+        if !opened_from_wall {
+            self.handle_pointer(ctx);
+        }
 
         // 执行待处理动作
         self.run_pending(ctx);
@@ -3927,8 +4002,11 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::Title(title));
         }
 
-        // 同步原生窗口全屏状态（包括本帧缩略图双击产生的变化）。
-        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+        // 同步原生窗口全屏状态（仅在状态变化时发送，避免每帧触发重绘与全屏切换命令导致画面闪烁）。
+        if self.last_sent_fullscreen != Some(self.fullscreen) {
+            self.last_sent_fullscreen = Some(self.fullscreen);
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+        }
 
         // 请求重绘（幻灯片/状态栏动画/缩略图生成中需要）
         if self.slideshow || self.status_timer > 0.0 || self.loading || self.thumbs.has_inflight() {
