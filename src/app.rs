@@ -3914,7 +3914,10 @@ impl eframe::App for App {
                 self.viewport_rect = ui.max_rect();
                 match self.view {
                     View::Gallery => {
-                        if self.loading {
+                        // 翻图时保留上一张已经上传到 GPU 的纹理，直到新图准备好后
+                        // 再原子替换。否则这里先画 spinner 会把图片区域清成背景色，
+                        // 在全屏黑色背景下就会产生明显的黑屏闪烁。
+                        if self.loading && self.loaded.is_none() {
                             ui.centered_and_justified(|ui| {
                                 ui.spinner();
                                 ui.label(self.lang.tr(K::Loading));
