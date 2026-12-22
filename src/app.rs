@@ -794,11 +794,11 @@ impl App {
         }
     }
 
-    /// 更新应用内全屏状态，并把原生窗口切换延迟到下一帧。
+    /// 更新应用内全屏状态，并延迟原生窗口切换。
     ///
     /// eframe/Windows 的 borderless fullscreen 会异步触发 WM_SIZE。若在双击
-    /// 处理的同一帧发送命令，窗口重配置可能打断当前帧的呈现；延后一帧可以
-    /// 先把已经加载的图片绘制出来，作为切换期间的稳定画面。
+    /// 处理的同一帧发送命令，窗口重配置可能打断当前帧的呈现；先绘制图片，
+    /// 并在图片仍加载时继续等待，可以避免重配置期间出现空白或旧图帧。
     fn set_fullscreen(&mut self, fullscreen: bool) {
         if self.fullscreen == fullscreen {
             return;
@@ -3778,10 +3778,31 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// 全屏切换和窗口尺寸调整期间，Windows 可能短暂展示刚清空的 OpenGL 表面。
+    /// 使用不透明清屏色，避免默认半透明清屏与桌面合成造成黑闪。
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        let color = if self.fullscreen {
+            Color32::BLACK
+        } else {
+            self.pal.bg
+        };
+        color.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         // 只在状态变更后的下一帧应用原生窗口全屏。这样本帧可以先在原窗口
         // 内完成目标图片的绘制，避免 Windows 调整窗口尺寸时出现空白帧。
         let fullscreen_to_apply = self.pending_fullscreen.take();
+        // 只依据本帧开始时的状态判断目标图片是否已经至少绘制过一帧。
+        // poll_loader 可能在本帧刚好收到结果；那时纹理虽可绘制，尚未
+        // 实际提交过一帧，不应立即让窗口进入异步尺寸重配置。
+        let image_ready_at_frame_start = self.view == View::Gallery
+            && (self.load_error
+                || (!self.loading
+                    && self
+                        .loaded
+                        .as_ref()
+                        .is_some_and(|loaded| self.gallery.current() == Some(&loaded.path))));
 
         // 缓存屏幕尺寸
         self.cached_screen_size = ctx.screen_rect().size();
@@ -4131,9 +4152,15 @@ impl eframe::App for App {
         // 应用上一帧请求的原生窗口全屏状态。若这一帧用户又反向切换，
         // 放弃过时请求，让新的请求再等待一帧，避免连续调整窗口造成闪烁。
         if let Some(fullscreen) = fullscreen_to_apply {
-            if fullscreen == self.fullscreen && self.last_sent_fullscreen != Some(fullscreen) {
-                self.last_sent_fullscreen = Some(fullscreen);
-                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(fullscreen));
+            if fullscreen == self.fullscreen {
+                // 进入全屏前目标图必须已经在上一帧绘制过。否则继续等待，
+                // 避免解码完成/贴图上传的首帧与 Windows 窗口重配置叠在一起。
+                if fullscreen && !image_ready_at_frame_start {
+                    self.pending_fullscreen = Some(fullscreen);
+                } else if self.last_sent_fullscreen != Some(fullscreen) {
+                    self.last_sent_fullscreen = Some(fullscreen);
+                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(fullscreen));
+                }
             }
         }
 
