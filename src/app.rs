@@ -125,6 +125,9 @@ const SORT_MENU_FONT_SIZE: f32 = 12.5;
 /// 应用主状态
 pub struct App {
     gallery: Gallery,
+    /// 后台目录首次扫描完成后定位的命令行/打开文件目标，或同级目录末项。
+    scan_select_path: Option<PathBuf>,
+    scan_select_last: bool,
     config: Config,
     lang: Lang,
     pal: Palette,
@@ -250,7 +253,7 @@ impl App {
         let lang = Lang::from_config(&config.language);
         let pal = Palette::from_config(&config);
         let (dir, file) = resolve_initial_path(initial_path.as_deref());
-        let mut gallery = Gallery::with_settings(dir, config.sort_settings());
+        let mut gallery = Gallery::background(dir, config.sort_settings());
         if let Some(f) = &file {
             if let Some(pos) = gallery.files.iter().position(|p| p == f) {
                 gallery.index = pos;
@@ -270,6 +273,8 @@ impl App {
 
         let mut app = Self {
             gallery,
+            scan_select_path: file,
+            scan_select_last: false,
             config,
             lang,
             pal,
@@ -630,7 +635,9 @@ impl App {
         self.internal_drag = None;
         self.drag_drop_target = None;
         self.wall_band = None;
-        self.gallery = Gallery::with_settings(dir, self.config.sort_settings());
+        self.gallery = Gallery::background(dir, self.config.sort_settings());
+        self.scan_select_path = None;
+        self.scan_select_last = false;
         self.sync_wall_selection_to_current();
         self.slideshow = false;
         self.slideshow_timer = 0.0;
@@ -665,9 +672,20 @@ impl App {
 
     /// 检查当前目录是否有外部增删改；有变化时自动刷新图片墙与单图视图。
     fn poll_directory_changes(&mut self, cc: &Context) {
-        let Some(changed) = self.gallery.rescan_if_changed() else {
+        let was_empty = self.gallery.files.is_empty() && self.gallery.folders.is_empty();
+        let Some(changed) = self.gallery.poll_scan() else {
             return;
         };
+        if let Some(path) = self.scan_select_path.take() {
+            self.gallery.select_path(&path);
+        }
+        if self.scan_select_last {
+            self.gallery.last();
+            self.scan_select_last = false;
+        }
+        if was_empty {
+            self.sync_wall_selection_to_current();
+        }
         self.prune_wall_selection();
         self.wall_band = None;
         for path in &changed {
@@ -705,7 +723,9 @@ impl App {
 
     /// 切换到同级的另一个目录（保持当前视图和幻灯片状态）
     fn replace_directory(&mut self, dir: PathBuf, select_last: bool, cc: &Context) {
-        let mut gallery = Gallery::with_settings(dir, self.config.sort_settings());
+        let mut gallery = Gallery::background(dir, self.config.sort_settings());
+        self.scan_select_path = None;
+        self.scan_select_last = select_last;
         if select_last && !gallery.files.is_empty() {
             gallery.last();
         }
@@ -1304,7 +1324,9 @@ impl App {
         let Some(parent) = path.parent().map(Path::to_path_buf) else {
             return;
         };
-        self.gallery = Gallery::with_settings(parent, self.config.sort_settings());
+        self.gallery = Gallery::background(parent, self.config.sort_settings());
+        self.scan_select_path = Some(path.clone());
+        self.scan_select_last = false;
         if let Some(pos) = self.gallery.files.iter().position(|p| p == &path) {
             self.gallery.index = pos;
         }
@@ -2824,7 +2846,12 @@ impl App {
             self.wall_band = None;
             self.wall_image_hits.clear();
             ui.centered_and_justified(|ui| {
-                ui.label(RichText::new(lang.tr(K::NoImages)).color(pal.muted));
+                if self.gallery.scanning() {
+                    ui.spinner();
+                    ui.label(lang.tr(K::Loading));
+                } else {
+                    ui.label(RichText::new(lang.tr(K::NoImages)).color(pal.muted));
+                }
             });
             return;
         }
@@ -3857,8 +3884,11 @@ impl eframe::App for App {
         let watch_now = ctx.input(|i| i.time);
         if watch_now >= self.dir_watch_at {
             self.dir_watch_at = watch_now + DIR_WATCH_INTERVAL_SECS;
-            self.poll_directory_changes(ctx);
+            if !self.gallery.scanning() {
+                self.gallery.rescan();
+            }
         }
+        self.poll_directory_changes(ctx);
 
         // 轮询加载结果
         self.poll_loader(ctx);
@@ -3967,7 +3997,7 @@ impl eframe::App for App {
                         // 翻图时保留上一张已经上传到 GPU 的纹理，直到新图准备好后
                         // 再原子替换。否则这里先画 spinner 会把图片区域清成背景色，
                         // 在全屏黑色背景下就会产生明显的黑屏闪烁。
-                        if self.loading && self.loaded.is_none() {
+                        if (self.loading || self.gallery.scanning()) && self.loaded.is_none() {
                             ui.centered_and_justified(|ui| {
                                 ui.spinner();
                                 ui.label(self.lang.tr(K::Loading));
@@ -4196,6 +4226,9 @@ impl eframe::App for App {
         // 请求重绘（幻灯片/状态栏动画/缩略图生成中需要）
         if self.slideshow || self.status_timer > 0.0 || self.loading || self.thumbs.has_inflight() {
             ctx.request_repaint();
+        }
+        if self.gallery.scanning() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
         // 安排下一次目录变动检查
         let watch_wait = (self.dir_watch_at - watch_now).max(0.0);

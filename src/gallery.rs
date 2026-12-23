@@ -7,6 +7,29 @@ use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, atomic::{AtomicU64, Ordering as AtomicOrdering}, mpsc};
+
+#[derive(Debug)]
+struct ScanRequest {
+    generation: u64,
+    dir: PathBuf,
+    settings: SortSettings,
+}
+
+#[derive(Debug)]
+struct GalleryWorker {
+    tx: mpsc::Sender<ScanRequest>,
+    rx: mpsc::Receiver<(u64, Gallery)>,
+    generation: Arc<AtomicU64>,
+    pending: bool,
+    applied_settings: SortSettings,
+}
+
+impl Drop for GalleryWorker {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+}
 
 /// 支持的图片扩展名（小写，不含点；与 Path::extension() 返回值一致）
 pub const IMAGE_EXTS: &[&str] = &[
@@ -173,6 +196,10 @@ fn meta_for(path: &Path, meta: Option<&fs::Metadata>, is_dir: bool) -> FileMeta 
 
 /// 扫描目录中的图片与子文件夹，并缓存基础元数据（不读取图片头）
 fn scan_dir_raw(dir: &Path) -> ScannedDir {
+    scan_dir_cancellable(dir, &|| false)
+}
+
+fn scan_dir_cancellable(dir: &Path, cancelled: &dyn Fn() -> bool) -> ScannedDir {
     let mut scanned = ScannedDir {
         files: Vec::new(),
         folders: Vec::new(),
@@ -182,6 +209,7 @@ fn scan_dir_raw(dir: &Path) -> ScannedDir {
         return scanned;
     };
     for entry in entries.filter_map(|e| e.ok()) {
+        if cancelled() { break; }
         let path = entry.path();
         let Ok(file_type) = entry.file_type() else {
             continue;
@@ -257,13 +285,14 @@ fn probe_dimensions(path: &Path) -> Option<(u32, u32)> {
     reader.into_dimensions().ok()
 }
 
-fn sum_frame_delays<I>(frames: I) -> u64
+fn sum_frame_delays_cancellable<I>(frames: I, cancelled: &dyn Fn() -> bool) -> u64
 where
     I: Iterator<Item = image::ImageResult<image::Frame>>,
 {
     // 用微秒累计，避免逐帧取整带来的误差
     let mut total_us: u64 = 0;
     for frame in frames.flatten() {
+        if cancelled() { break; }
         let (num, den) = frame.delay().numer_denom_ms();
         if den > 0 {
             total_us = total_us.saturating_add((num as u64).saturating_mul(1_000) / den as u64);
@@ -274,6 +303,10 @@ where
 
 /// 读取动画图片的总时长（毫秒）。静态图片与无法解码的文件返回 0。
 fn probe_duration_ms(path: &Path) -> u64 {
+    probe_duration_cancellable(path, &|| false)
+}
+
+fn probe_duration_cancellable(path: &Path, cancelled: &dyn Fn() -> bool) -> u64 {
     use image::AnimationDecoder;
     let Ok(reader) = image::ImageReader::open(path)
         .and_then(|r| r.with_guessed_format())
@@ -291,7 +324,7 @@ fn probe_duration_ms(path: &Path) -> u64 {
             let Ok(decoder) = image::codecs::gif::GifDecoder::new(BufReader::new(file)) else {
                 return 0;
             };
-            sum_frame_delays(decoder.into_frames())
+            sum_frame_delays_cancellable(decoder.into_frames(), cancelled)
         }
         image::ImageFormat::Png => {
             let Ok(decoder) = image::codecs::png::PngDecoder::new(BufReader::new(file)) else {
@@ -303,13 +336,13 @@ fn probe_duration_ms(path: &Path) -> u64 {
             let Ok(apng) = decoder.apng() else {
                 return 0;
             };
-            sum_frame_delays(apng.into_frames())
+            sum_frame_delays_cancellable(apng.into_frames(), cancelled)
         }
         image::ImageFormat::WebP => {
             let Ok(decoder) = image::codecs::webp::WebPDecoder::new(BufReader::new(file)) else {
                 return 0;
             };
-            sum_frame_delays(decoder.into_frames())
+            sum_frame_delays_cancellable(decoder.into_frames(), cancelled)
         }
         _ => 0,
     }
@@ -694,9 +727,113 @@ pub struct Gallery {
     meta: HashMap<PathBuf, FileMeta>,
     /// 图片墙显示顺序（文件夹 + 图片，已按分组/文件夹设置排列）
     wall_order: Vec<WallEntry>,
+    worker: Option<GalleryWorker>,
 }
 
 impl Gallery {
+    /// UI 使用的非阻塞画廊；所有磁盘扫描和媒体探测都在专用线程完成。
+    pub fn background(dir: PathBuf, settings: SortSettings) -> Self {
+        let (tx, requests) = mpsc::channel::<ScanRequest>();
+        let (results, rx) = mpsc::channel();
+        let generation = Arc::new(AtomicU64::new(0));
+        let latest = Arc::clone(&generation);
+        std::thread::spawn(move || {
+            let mut cached_dir = PathBuf::new();
+            let mut cached_meta: HashMap<PathBuf, FileMeta> = HashMap::new();
+            while let Ok(mut request) = requests.recv() {
+                while let Ok(newer) = requests.try_recv() {
+                    request = newer;
+                }
+                let stale = || latest.load(AtomicOrdering::Relaxed) != request.generation;
+                if stale() { continue; }
+                let scanned = scan_dir_cancellable(&request.dir, &stale);
+                if stale() { continue; }
+                let mut gallery = Self::empty(request.dir, request.settings);
+                gallery.files = scanned.files;
+                gallery.folders = scanned.folders;
+                gallery.meta = scanned.meta;
+                if gallery.dir == cached_dir {
+                    for (path, meta) in &mut gallery.meta {
+                        if let Some(old) = cached_meta.get(path).filter(|old| same_entry_identity(old, meta)) {
+                            meta.dimensions = old.dimensions;
+                            meta.duration_ms = old.duration_ms;
+                        }
+                    }
+                }
+                let need_dims = request.settings.mode.field() == SortField::Dimensions
+                    || request.settings.group_by == GroupBy::Dimensions;
+                let need_duration = request.settings.mode.field() == SortField::Duration
+                    || request.settings.group_by == GroupBy::Duration;
+                for path in &gallery.files {
+                    if stale() { break; }
+                    let Some(meta) = gallery.meta.get_mut(path) else { continue; };
+                    if need_dims && meta.dimensions.is_none() {
+                        meta.dimensions = probe_dimensions(path);
+                    }
+                    if need_duration && meta.duration_ms.is_none() {
+                        meta.duration_ms = Some(probe_duration_cancellable(path, &stale));
+                    }
+                }
+                if stale() { continue; }
+                gallery.sort_files_and_folders();
+                gallery.rebuild_wall_order();
+                cached_dir = gallery.dir.clone();
+                cached_meta = gallery.meta.clone();
+                if results.send((request.generation, gallery)).is_err() { break; }
+            }
+        });
+        let mut gallery = Self::empty(dir, settings);
+        gallery.worker = Some(GalleryWorker { tx, rx, generation, pending: false, applied_settings: settings });
+        gallery.rescan();
+        gallery
+    }
+
+    fn empty(dir: PathBuf, settings: SortSettings) -> Self {
+        Self {
+            dir, files: Vec::new(), folders: Vec::new(), index: 0,
+            shuffle_order: None, sort_mode: settings.mode, group_by: settings.group_by,
+            folder_order: settings.folder_order, meta: HashMap::new(), wall_order: Vec::new(),
+            worker: None,
+        }
+    }
+
+    pub fn scanning(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| worker.pending)
+    }
+
+    /// 在 UI 线程原子采用最新快照，并按路径保留用户在扫描期间选中的图片。
+    pub fn poll_scan(&mut self) -> Option<Vec<PathBuf>> {
+        let worker = self.worker.as_mut()?;
+        let mut ready = None;
+        while let Ok((generation, gallery)) = worker.rx.try_recv() {
+            if generation == worker.generation.load(AtomicOrdering::Relaxed) {
+                ready = Some(gallery);
+            }
+        }
+        let mut gallery = ready?;
+        worker.pending = false;
+        let changed = changed_paths(&self.meta, &gallery.meta);
+        let same_order = self.files == gallery.files && self.folders == gallery.folders;
+        let same_settings = worker.applied_settings == gallery.current_settings();
+        worker.applied_settings = gallery.current_settings();
+        if changed.is_empty() && same_order && same_settings { return None; }
+        let current = self.current().cloned();
+        gallery.index = current.as_ref().and_then(|path| gallery.files.iter().position(|p| p == path))
+            .unwrap_or(self.index.min(gallery.files.len().saturating_sub(1)));
+        if self.shuffle_order.is_some() {
+            gallery.toggle_shuffle();
+        }
+        gallery.worker = self.worker.take();
+        *self = gallery;
+        Some(changed)
+    }
+
+    pub fn select_path(&mut self, path: &Path) {
+        if let Some(index) = self.files.iter().position(|p| p == path) {
+            self.index = index;
+        }
+    }
+
     #[cfg(test)]
     pub fn new(dir: PathBuf) -> Self {
         Self::with_sort(dir, SortMode::NameAsc)
@@ -727,6 +864,7 @@ impl Gallery {
             folder_order: settings.folder_order,
             meta: scanned.meta,
             wall_order: Vec::new(),
+            worker: None,
         };
         gallery.ensure_media();
         gallery.sort_files_and_folders();
@@ -923,12 +1061,21 @@ impl Gallery {
 
     /// 从文件列表重建，保持当前文件
     pub fn rescan(&mut self) {
+        if let Some(worker) = &mut self.worker {
+            let generation = worker.generation.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+            worker.pending = worker.tx.send(ScanRequest {
+                generation, dir: self.dir.clone(),
+                settings: SortSettings { mode: self.sort_mode, group_by: self.group_by, folder_order: self.folder_order },
+            }).is_ok();
+            return;
+        }
         let scanned = scan_dir_raw(&self.dir);
         self.apply_scanned(scanned);
     }
 
     /// 检查当前目录是否有外部增删改（图片或子文件夹）。
     /// 有变化时重扫并保持当前图片，返回新增/修改/删除涉及的路径；无变化返回 None。
+    #[cfg(test)]
     pub fn rescan_if_changed(&mut self) -> Option<Vec<PathBuf>> {
         let scanned = scan_dir_raw(&self.dir);
         let changed = changed_paths(&self.meta, &scanned.meta);
