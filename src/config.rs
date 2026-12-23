@@ -270,6 +270,7 @@ pub struct Config {
     pub crop_thumbnails: bool,
     /// 图片墙单个缩略图尺寸
     pub wall_cell: f32,
+    pub wall_scroll_factor: f32,
     /// 图片墙显示模式：仅图片、图片+文件名、图片+文件名+文件夹
     pub wall_view_mode: WallViewMode,
     /// 窗口标题显示图片信息
@@ -347,6 +348,7 @@ impl Default for Config {
             slideshow_loop: true,
             crop_thumbnails: false,
             wall_cell: 180.0,
+            wall_scroll_factor: 1.0,
             wall_view_mode: WallViewMode::ExtendedFolders,
             window_title_info: true,
             fullscreen_info_bar: true,
@@ -403,6 +405,7 @@ impl Config {
         self.quick_access.retain(|s| !s.trim().is_empty());
         self.slideshow_secs = clamp_finite(self.slideshow_secs, 0.5, 3600.0, 3.0);
         self.wall_cell = clamp_finite(self.wall_cell, 90.0, 320.0, 180.0);
+        self.wall_scroll_factor = clamp_finite(self.wall_scroll_factor, 0.25, 4.0, 1.0);
         self.ui_scale = clamp_finite(self.ui_scale, 0.8, 1.5, 1.0);
         self.zoom_step = clamp_finite(self.zoom_step, 0.05, 1.0, 0.10);
         self.jpeg_quality = self.jpeg_quality.clamp(1, 100);

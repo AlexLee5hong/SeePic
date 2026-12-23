@@ -1440,6 +1440,10 @@ impl App {
     // ───────────────────────────── 输入事件 ─────────────────────────────
 
     fn toggle_panel(&mut self, target: Panel) {
+        // 顶部弹出菜单与其它面板互斥，切换到面板时不要让旧菜单继续悬浮。
+        self.wall_view_menu_open = false;
+        self.sort_menu_open = false;
+        self.sort_submenu = SortSubmenu::None;
         if self.panel == target {
             if target == Panel::Settings {
                 self.settings_ui.cancel();
@@ -1793,6 +1797,10 @@ impl App {
         }
         let ctrl = ctx.input(|i| i.modifiers.command);
         if self.view == View::Wall {
+            let factor = self.config.wall_scroll_factor.clamp(0.25, 4.0);
+            // 保留 egui 已经计算出的平滑滚动量，只调整幅度。
+            // 直接用 raw_scroll_delta 覆盖会让滚动跳跃，尤其在触控板上更明显。
+            ctx.input_mut(|i| i.smooth_scroll_delta *= factor);
             if ctrl {
                 let step = if scroll > 0.0 { 12.0 } else { -12.0 };
                 self.config.wall_cell = (self.config.wall_cell + step).clamp(90.0, 320.0);
@@ -2043,7 +2051,9 @@ impl App {
                     self.drag_drop_target = None;
                 }
             }
-            if resp.is_pointer_button_down_on() || resp.dragged_by(PointerButton::Primary) {
+            // 只有真正开始拖动后才切换抓取光标。若仅按下左键也切换光标，
+            // 双击时会在两次按下之间短暂显示“移动”光标。
+            if resp.dragged_by(PointerButton::Primary) {
                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
             }
         }
@@ -2234,6 +2244,13 @@ impl App {
             }
         }
         if button_response.clicked() {
+            // 视图选项、排序菜单和设置面板不能同时显示。
+            self.sort_menu_open = false;
+            self.sort_submenu = SortSubmenu::None;
+            if self.panel == Panel::Settings {
+                self.settings_ui.cancel();
+            }
+            self.panel = Panel::None;
             self.wall_view_menu_open = !self.wall_view_menu_open;
         }
         if self.wall_view_menu_open {
@@ -2265,12 +2282,14 @@ impl App {
 
     /// 图片墙缩略图大小滑块：只显示滑块，不显示文字或数值。
     fn draw_wall_size_slider(&mut self, ui: &mut Ui) {
-        let changed = ui
-            .add_sized(
+        let response = ui.add_sized(
                 [110.0, 20.0],
                 Slider::new(&mut self.config.wall_cell, 90.0..=320.0).show_value(false),
-            )
-            .changed();
+            );
+        if response.clicked() || response.drag_started() {
+            self.wall_view_menu_open = false;
+        }
+        let changed = response.changed();
         if changed {
             self.config.sanitize();
             self.config.save();
@@ -2360,6 +2379,11 @@ impl App {
 
         self.sort_button_rect = rect;
         if resp.clicked() {
+            self.wall_view_menu_open = false;
+            if self.panel == Panel::Settings {
+                self.settings_ui.cancel();
+                self.panel = Panel::None;
+            }
             self.sort_menu_open = !self.sort_menu_open;
             self.sort_submenu = SortSubmenu::None;
             ui.ctx().request_repaint();
@@ -2400,6 +2424,7 @@ impl App {
         painter.circle_stroke(center, 2.0, Stroke::new(1.5_f32, color));
 
         if resp.clicked() {
+            self.wall_view_menu_open = false;
             self.sort_menu_open = false;
             self.sort_submenu = SortSubmenu::None;
             self.toggle_panel(Panel::Settings);
@@ -2997,9 +3022,8 @@ impl App {
                             }
                             // 仅在按住左键（准备/开始拖拽）时显示抓取光标；
                             // 平时保持默认光标，按住拖动可在程序内移动或拖到资源管理器等应用
-                            if resp.is_pointer_button_down_on()
-                                || resp.dragged_by(PointerButton::Primary)
-                            {
+                            // 不要在普通点击/双击的按下阶段显示拖动光标；只有实际拖动时才显示。
+                            if resp.dragged_by(PointerButton::Primary) {
                                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
                             }
                             if resp.drag_started_by(PointerButton::Primary) {

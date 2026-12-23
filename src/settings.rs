@@ -580,6 +580,12 @@ fn general_page(ui: &mut Ui, lang: Lang, pal: &Palette, draft: &mut Config) {
             ui.label(lang.tr(K::PrefWallCell));
             drag_value(ui, &mut draft.wall_cell, 90.0..=320.0, 2.0, " px");
         });
+        ui.horizontal(|ui| {
+            ui.label(lang.tr(K::PrefWallScrollFactor));
+            ui.add(Slider::new(&mut draft.wall_scroll_factor, 0.25..=4.0)
+                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                .max_decimals(2));
+        });
     });
 
     // 界面微调
