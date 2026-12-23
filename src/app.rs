@@ -1845,7 +1845,7 @@ impl App {
         self.fit_mode = FitMode::Actual;
     }
 
-    /// 处理鼠标：右键平移、双击全屏、裁剪框选
+    /// 处理鼠标：拖动平移、双击全屏、裁剪框选
     fn handle_pointer(&mut self, ctx: &Context) {
         if self.view != View::Gallery
             || self.panel != Panel::None
@@ -1859,8 +1859,12 @@ impl App {
         {
             return;
         }
-        // 右键平移
-        if ctx.input(|i| i.pointer.secondary_down()) {
+        // 平移图片：右键始终可拖动；全屏浏览时左键也用于平移，
+        // 这样按空格/滚轮放大后可以直接用鼠标拖动查看（非全屏左键保留给拖出文件）。
+        let primary_pan = self.fullscreen && self.edit_mode == EditMode::None;
+        let panning =
+            ctx.input(|i| i.pointer.secondary_down() || (primary_pan && i.pointer.primary_down()));
+        if panning {
             let delta = ctx.input(|i| i.pointer.delta());
             if delta != Vec2::ZERO {
                 if let Some(l) = &self.loaded {
@@ -1874,6 +1878,7 @@ impl App {
                 self.pan += delta;
                 self.fit_mode = FitMode::Actual;
             }
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
         }
         // 双击图片进入全屏；全屏浏览时再次双击退出全屏并返回图片墙
         if self.edit_mode == EditMode::None

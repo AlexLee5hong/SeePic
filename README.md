@@ -86,7 +86,7 @@ The defaults below can be remapped in **Preferences → Controls** (next/previou
 | `Space` | Cycle through fit modes |
 | `1` / `2` / `3` | Fit to window / fit to width / actual size |
 | `Ctrl` + wheel | Zoom in / out (swap with plain wheel in Preferences → Controls) |
-| Right-drag | Pan the image |
+| Right-drag (or left-drag in fullscreen) | Pan the image |
 | `F` / `F11` / double-click | Toggle fullscreen |
 | `Ctrl` + wheel (wall) | Resize wall thumbnails (90–320 px) |
 
