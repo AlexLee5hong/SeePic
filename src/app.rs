@@ -190,6 +190,7 @@ pub struct App {
 
     // 缓存的屏幕尺寸
     cached_screen_size: Vec2,
+    cached_pixels_per_point: f32,
     /// 中央面板的实际显示区域（用于居中/裁剪坐标换算）
     viewport_rect: Rect,
     /// 图片墙视图下把当前选中缩略图滚动到可见区域
@@ -321,6 +322,7 @@ impl App {
             pending_up_dir: false,
             pending_toggle_sidebar: false,
             cached_screen_size: Vec2::ZERO,
+            cached_pixels_per_point: 0.0,
             viewport_rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0)),
             wall_scroll_pending: false,
             wall_scroll_offset: Vec2::ZERO,
@@ -3859,8 +3861,21 @@ impl eframe::App for App {
                         .as_ref()
                         .is_some_and(|loaded| self.gallery.current() == Some(&loaded.path))));
 
-        // 缓存屏幕尺寸
-        self.cached_screen_size = ctx.screen_rect().size();
+        // 窗口最大化/还原会改变图片墙可视区域。布局列数随宽度改变后，
+        // 原滚动偏移可能不再包含当前选中项，因此重新将当前图片滚入视口。
+        let screen_size = ctx.screen_rect().size();
+        let pixels_per_point = ctx.pixels_per_point();
+        let viewport_changed = self.cached_screen_size != Vec2::ZERO
+            && ((screen_size - self.cached_screen_size).length_sq() > 1.0
+                || (pixels_per_point - self.cached_pixels_per_point).abs() > 0.01);
+        if self.view == View::Wall && viewport_changed {
+            // 全屏进出可能改变窗口尺寸或 DPI（笔记本内屏和外接屏常不同）。
+            // 让图片墙按新视口重新定位，并额外提交一帧，避免沿用旧视口裁剪结果。
+            self.wall_scroll_pending = true;
+            ctx.request_repaint();
+        }
+        self.cached_screen_size = screen_size;
+        self.cached_pixels_per_point = pixels_per_point;
         // 每帧由侧边栏 / 图片墙重新计算当前拖拽放置目标
         self.drag_drop_target = None;
 
