@@ -36,6 +36,9 @@ fn main() {
 
     let app = app::App::new(initial_path);
     let title = app.window_title();
+    // 供 wgpu surface 错误回调唤醒界面立即重绘（surface 重建后首帧若被跳过，必须立刻补画）。
+    let egui_ctx_slot: std::sync::Arc<std::sync::OnceLock<egui::Context>> =
+        std::sync::Arc::new(std::sync::OnceLock::new());
 
     // 默认最大化。注意不要再设置 with_inner_size：eframe 会在窗口创建后
     // 按该尺寸再次请求调整大小，在 Windows 上会把已最大化的窗口还原。
@@ -49,18 +52,44 @@ fn main() {
         viewport = viewport.with_icon(icon);
     }
 
+    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+    // wgpu 默认枚举顺序是 Vulkan 优先于 DX12；Windows（尤其 AMD 核显驱动）的 Vulkan
+    // 交换链在无边框全屏和尺寸重配时容易出现横向黑条/黑块。Windows 上固定走 DXGI/D3D12。
+    #[cfg(target_os = "windows")]
+    {
+        wgpu_options.supported_backends = eframe::wgpu::Backends::DX12;
+    }
+    // 限制交换链排队帧数为 1，避免全屏切换后仍在展示队列里滞留的窗口态旧帧。
+    wgpu_options.desired_maximum_frame_latency = Some(1);
+    {
+        let ctx_slot = egui_ctx_slot.clone();
+        wgpu_options.on_surface_error = std::sync::Arc::new(move |err| {
+            if err != eframe::wgpu::SurfaceError::OutOfMemory {
+                eprintln!("wgpu surface error, recreating surface: {err}");
+                // 立即重建交换链，并唤醒事件循环立刻补画，避免停留在未绘制的黑缓冲上。
+                if let Some(ctx) = ctx_slot.get() {
+                    ctx.request_repaint();
+                }
+                eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface
+            } else {
+                eframe::egui_wgpu::SurfaceErrorAction::SkipFrame
+            }
+        });
+    }
+
     let native_options = eframe::NativeOptions {
         viewport,
-        // WGPU 不复用 OpenGL 的窗口表面状态，规避 Windows 全屏切换后
-        // 部分显卡驱动在鼠标触发重绘时出现的横向黑斑。
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options,
         ..Default::default()
     };
 
+    let ctx_slot_for_creator = egui_ctx_slot.clone();
     let cc = eframe::run_native(
         "SeePic",
         native_options,
         Box::new(move |cc| {
+            let _ = ctx_slot_for_creator.set(cc.egui_ctx.clone());
             setup_chinese_fonts(&cc.egui_ctx);
             // 应用配置中的主题、强调色与界面缩放（之后在首选项点击“应用/确定”时重新应用）
             theme::apply(&cc.egui_ctx, app.config());

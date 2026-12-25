@@ -211,13 +211,18 @@ pub struct App {
     settings_ui: SettingsUi,
     /// 待确认的删除操作：(是否永久删除, 目标文件列表)
     confirm_delete: Option<(bool, Vec<PathBuf>)>,
-    /// 上次发送给窗口的全屏状态
+    /// 上次发送给窗口的原生全屏状态（用于去重，避免重复命令触发多余 WM_SIZE）
     last_sent_fullscreen: Option<bool>,
-    /// 延迟到下一帧发送的原生全屏状态。
-    ///
-    /// 先绘制目标图片，再让 Windows 调整窗口尺寸，避免双击同一帧同时发生
-    /// UI 切换和窗口重配置时出现黑帧/闪屏。
-    pending_fullscreen: Option<bool>,
+    /// 进入/退出全屏后持续补帧的截止时间（egui 时间，秒）。
+    /// Windows borderless 全屏会异步触发多轮 WM_SIZE / ResizeBuffers / WM_PAINT，
+    /// 窗口态与全屏态切换期间必须保持连续提交完整画面，避免停留在未绘制的黑缓冲上。
+    fullscreen_settle_until: f64,
+    /// 全屏左键平移是否已解锁（双击进入全屏后需先松开左键，避免残余按键位移触发平移偏移）。
+    primary_pan_armed: bool,
+    /// 解码等待期间使用的目标图片缩略图占位纹理（避免全屏黑底 spinner）。
+    loading_placeholder: Option<TextureHandle>,
+    /// 图片布局使用的视口矩形（全屏期间对齐目标显示器尺寸，消除过渡帧黑边跳变）。
+    image_viewport_rect: Rect,
     /// 上次发送给窗口标题栏的文本（仅在变化时发送命令）
     last_title: String,
     /// 右上角排序菜单是否展开
@@ -334,7 +339,10 @@ impl App {
             settings_ui: SettingsUi::default(),
             confirm_delete: None,
             last_sent_fullscreen: Some(false),
-            pending_fullscreen: None,
+            fullscreen_settle_until: 0.0,
+            primary_pan_armed: true,
+            loading_placeholder: None,
+            image_viewport_rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0)),
             last_title: String::new(),
             sort_menu_open: false,
             sort_submenu: SortSubmenu::None,
@@ -421,12 +429,15 @@ impl App {
         // 悬停时已经预加载好全屏纹理：直接切换，避免解码等待和先显示低清图的拉伸感
         if let Some(loaded) = self.prefetcher.take(&path, params) {
             self.loaded = Some(loaded);
+            self.loading_placeholder = None;
             self.loading = false;
             self.load_error = false;
             self.reset_view_state();
             cc.request_repaint();
             return;
         }
+        // 准备目标图片已缓存的缩略图作为解码期占位（解码完成后直接替换为高清纹理）
+        self.loading_placeholder = self.thumbs.peek_any(&path);
         self.loading = true;
         self.load_error = false;
         self.loader.request(path, cc.clone(), params);
@@ -452,6 +463,7 @@ impl App {
         let params = self.load_params();
         if let Some(loaded) = self.prefetcher.take(&path, params) {
             self.loaded = Some(loaded);
+            self.loading_placeholder = None;
             self.loading = false;
             self.load_error = false;
             cc.request_repaint();
@@ -485,6 +497,7 @@ impl App {
                     return;
                 }
                 self.loaded = Some(loaded);
+                self.loading_placeholder = None;
                 self.loading = false;
                 self.load_error = false;
                 cc.request_repaint();
@@ -645,6 +658,7 @@ impl App {
         self.slideshow_timer = 0.0;
         self.view = View::Wall;
         self.loaded = None;
+        self.loading_placeholder = None;
         self.loading = false;
         self.load_error = false;
         self.edit_mode = EditMode::None;
@@ -738,6 +752,7 @@ impl App {
         self.wall_band = None;
         self.sync_wall_selection_to_current();
         self.loaded = None;
+        self.loading_placeholder = None;
         self.loading = false;
         self.load_error = false;
         self.edit_mode = EditMode::None;
@@ -812,21 +827,42 @@ impl App {
             None => true,
         };
         if need_load {
+            // 从图片墙打开新图片时，若已有的是上一张旧图，先用目标图的缩略图占位，
+            // 避免先闪现一张无关旧图再切换。翻页导航不走 open_single，仍保留旧图。
+            self.loaded = None;
             self.load_current(cc);
         }
     }
 
-    /// 更新应用内全屏状态，并延迟原生窗口切换。
+    /// 切换全屏并立即排队原生窗口命令。
     ///
-    /// eframe/Windows 的 borderless fullscreen 会异步触发 WM_SIZE。若在双击
-    /// 处理的同一帧发送命令，窗口重配置可能打断当前帧的呈现；先绘制图片，
-    /// 并在图片仍加载时继续等待，可以避免重配置期间出现空白或旧图帧。
-    fn set_fullscreen(&mut self, fullscreen: bool) {
-        if self.fullscreen == fullscreen {
-            return;
-        }
+    /// eframe 会在本帧绘制完成后（`paint_and_update_textures` 之后）统一执行
+    /// `ViewportCommand::Fullscreen`。本帧 UI 已切到全屏布局、且图片按目标显示器
+    /// 尺寸布局好，因此原生窗口调整时无需先画一张尺寸不匹配的中间帧，也不会多等一帧。
+    fn set_fullscreen(&mut self, fullscreen: bool, ctx: &Context) {
+        self.primary_pan_armed = false;
         self.fullscreen = fullscreen;
-        self.pending_fullscreen = Some(fullscreen);
+        let now = ctx.input(|i| i.time);
+        self.fullscreen_settle_until = self.fullscreen_settle_until.max(now + 0.45);
+        if self.last_sent_fullscreen != Some(fullscreen) {
+            self.last_sent_fullscreen = Some(fullscreen);
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(fullscreen));
+        }
+        ctx.request_repaint();
+    }
+
+    /// 计算图片布局视口：全屏（含原生窗口尚未完成重配的过渡期）始终按目标显示器的
+    /// 逻辑尺寸对齐，使进入全屏的第一帧图片位置/缩放与原生全屏完成后的最终帧完全一致，
+    /// 消除“先出左右黑边、再放大铺满”的画面跳变。
+    fn compute_image_viewport(&self, ctx: &Context) -> Rect {
+        if self.fullscreen {
+            if let Some(ms) = ctx.input(|i| i.viewport().monitor_size) {
+                if ms.x.is_finite() && ms.y.is_finite() && ms.x > 0.0 && ms.y > 0.0 {
+                    return Rect::from_min_size(Pos2::ZERO, ms);
+                }
+            }
+        }
+        self.viewport_rect
     }
 
     /// 执行待处理动作
@@ -1500,7 +1536,7 @@ impl App {
                     self.sync_wall_selection_to_current();
                 }
             },
-            Action::Fullscreen => self.set_fullscreen(!self.fullscreen),
+            Action::Fullscreen => self.set_fullscreen(!self.fullscreen, ctx),
             Action::FitCycle => {
                 let next = match self.fit_mode {
                     FitMode::Window => FitMode::Width,
@@ -1620,7 +1656,7 @@ impl App {
         }
         // 全屏时 Esc 始终优先退出，不受输入框或面板焦点影响。
         if self.fullscreen && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.set_fullscreen(false);
+            self.set_fullscreen(false, ctx);
             self.view = View::Wall;
             self.slideshow = false;
             self.edit_mode = EditMode::None;
@@ -1681,7 +1717,7 @@ impl App {
                             self.crop_start = None;
                             self.crop_current = None;
                         } else if self.fullscreen {
-                            self.set_fullscreen(false);
+                            self.set_fullscreen(false, ctx);
                         } else if self.view == View::Gallery {
                             self.view = View::Wall;
                             self.wall_scroll_pending = true;
@@ -1715,7 +1751,7 @@ impl App {
                         continue;
                     }
                     Key::F11 if !ctrl && !alt && !shift => {
-                        self.set_fullscreen(!self.fullscreen);
+                        self.set_fullscreen(!self.fullscreen, ctx);
                         continue;
                     }
                     Key::Num1 | Key::Num2 | Key::Num3 if !ctrl && !alt && !shift => {
@@ -1891,7 +1927,13 @@ impl App {
         }
         // 平移图片：右键始终可拖动；全屏浏览时左键也用于平移，
         // 这样按空格/滚轮放大后可以直接用鼠标拖动查看（非全屏左键保留给拖出文件）。
-        let primary_pan = self.fullscreen && self.edit_mode == EditMode::None;
+        // 双击进入全屏时左键可能尚未松开：先等左键完全松开再解锁左键平移，
+        // 防止把双击残余位移当成平移导致图片偏移、单侧冒出黑边。
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            self.primary_pan_armed = true;
+        }
+        let primary_pan =
+            self.fullscreen && self.edit_mode == EditMode::None && self.primary_pan_armed;
         let panning =
             ctx.input(|i| i.pointer.secondary_down() || (primary_pan && i.pointer.primary_down()));
         if panning {
@@ -1915,7 +1957,7 @@ impl App {
             && ctx.input(|i| i.pointer.button_double_clicked(PointerButton::Primary))
         {
             if self.fullscreen {
-                self.set_fullscreen(false);
+                self.set_fullscreen(false, ctx);
                 self.view = View::Wall;
                 self.slideshow = false;
                 self.panel = Panel::None;
@@ -1923,7 +1965,7 @@ impl App {
                 self.wall_scroll_pending = true;
                 self.sync_wall_selection_to_current();
             } else {
-                self.set_fullscreen(true);
+                self.set_fullscreen(true, ctx);
             }
         }
         // 裁剪框选
@@ -1988,7 +2030,7 @@ impl App {
         self.wall_band = None;
         self.hovered_prefetch = None;
         self.open_single(ctx);
-        self.set_fullscreen(true);
+        self.set_fullscreen(true, ctx);
         ctx.request_repaint();
         true
     }
@@ -2041,12 +2083,32 @@ impl App {
     /// 当前图片在视口中的显示矩形
     fn image_rect(&self) -> Option<Rect> {
         let loaded = self.loaded.as_ref()?;
-        let viewport = self.viewport_rect;
+        let viewport = self.image_viewport_rect;
         let img_size = Vec2::new(loaded.width as f32, loaded.height as f32);
         let scale = self.compute_scale(viewport.size(), img_size);
         let scaled_size = img_size * scale;
         let center = viewport.center() + self.pan;
         Some(Rect::from_center_size(center, scaled_size))
+    }
+
+    /// 解码等待期间绘制目标图片的缩略图占位（尺寸/比例与最终全图一致）。
+    /// 返回是否成功绘制了占位图。
+    fn render_placeholder_image(&self, ui: &mut Ui) -> bool {
+        let Some(tex) = self.loading_placeholder.as_ref() else {
+            return false;
+        };
+        let ts = tex.size_vec2();
+        if ts.x <= 0.0 || ts.y <= 0.0 {
+            return false;
+        }
+        let viewport = self.image_viewport_rect;
+        let scale = (viewport.width() / ts.x).min(viewport.height() / ts.y);
+        let scaled_size = ts * scale;
+        let center = viewport.center() + self.pan;
+        let img_rect = Rect::from_center_size(center, scaled_size);
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        ui.painter().image(tex.id(), img_rect, uv, Color32::WHITE);
+        true
     }
 
     // ────────────────────────────────────────────── 渲染 ──────────────────────────────────────────────
@@ -2084,7 +2146,7 @@ impl App {
             let Some(img_rect) = self.image_rect() else {
                 return;
             };
-            let viewport = self.viewport_rect;
+            let viewport = self.image_viewport_rect;
             let painter = ui.painter();
 
             // 透明图片时在图片下方绘制棋盘格
@@ -2128,7 +2190,7 @@ impl App {
             .unwrap_or("?");
         let scale = self
             .compute_scale(
-                self.viewport_rect.size(),
+                self.image_viewport_rect.size(),
                 vec2(loaded.width as f32, loaded.height as f32),
             )
             .x;
@@ -3375,7 +3437,7 @@ impl App {
             self.gallery.goto(i);
             if double_clicked {
                 self.open_single(cc);
-                self.set_fullscreen(true);
+                self.set_fullscreen(true, cc);
             }
             cc.request_repaint();
         }
@@ -3835,7 +3897,7 @@ impl App {
 }
 
 impl eframe::App for App {
-    /// 全屏切换和窗口尺寸调整期间，Windows 可能短暂展示刚清空的 OpenGL 表面。
+    /// 全屏切换和窗口尺寸调整期间，Windows 可能短暂展示刚清空的渲染表面。
     /// 使用不透明清屏色，避免默认半透明清屏与桌面合成造成黑闪。
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         let color = if self.fullscreen {
@@ -3847,19 +3909,8 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        // 只在状态变更后的下一帧应用原生窗口全屏。这样本帧可以先在原窗口
-        // 内完成目标图片的绘制，避免 Windows 调整窗口尺寸时出现空白帧。
-        let fullscreen_to_apply = self.pending_fullscreen.take();
-        // 只依据本帧开始时的状态判断目标图片是否已经至少绘制过一帧。
-        // poll_loader 可能在本帧刚好收到结果；那时纹理虽可绘制，尚未
-        // 实际提交过一帧，不应立即让窗口进入异步尺寸重配置。
-        let image_ready_at_frame_start = self.view == View::Gallery
-            && (self.load_error
-                || (!self.loading
-                    && self
-                        .loaded
-                        .as_ref()
-                        .is_some_and(|loaded| self.gallery.current() == Some(&loaded.path))));
+        let now_time = ctx.input(|i| i.time);
+        let native_fs = ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
 
         // 窗口最大化/还原会改变图片墙可视区域。布局列数随宽度改变后，
         // 原滚动偏移可能不再包含当前选中项，因此重新将当前图片滚入视口。
@@ -3868,10 +3919,13 @@ impl eframe::App for App {
         let viewport_changed = self.cached_screen_size != Vec2::ZERO
             && ((screen_size - self.cached_screen_size).length_sq() > 1.0
                 || (pixels_per_point - self.cached_pixels_per_point).abs() > 0.01);
-        if self.view == View::Wall && viewport_changed {
-            // 全屏进出可能改变窗口尺寸或 DPI（笔记本内屏和外接屏常不同）。
-            // 让图片墙按新视口重新定位，并额外提交一帧，避免沿用旧视口裁剪结果。
-            self.wall_scroll_pending = true;
+        if viewport_changed {
+            // 每次窗口尺寸变化（含全屏切换的连续 WM_SIZE）后延长一小段补帧窗口，
+            // 确保 ResizeBuffers 重建交换链或丢帧后立刻有新画面覆盖黑缓冲。
+            self.fullscreen_settle_until = self.fullscreen_settle_until.max(now_time + 0.3);
+            if self.view == View::Wall {
+                self.wall_scroll_pending = true;
+            }
             ctx.request_repaint();
         }
         self.cached_screen_size = screen_size;
@@ -3997,8 +4051,10 @@ impl eframe::App for App {
         }
 
         // 渲染主视图
+        let central_bg = if self.fullscreen { Color32::BLACK } else { pal.bg };
+        self.image_viewport_rect = self.compute_image_viewport(ctx);
         CentralPanel::default()
-            .frame(Frame::none().fill(pal.bg))
+            .frame(Frame::none().fill(central_bg))
             .show(ctx, |ui| {
                 // 顶部信息栏（全屏时隐藏，由全屏信息条代替）
                 if !self.fullscreen {
@@ -4006,26 +4062,26 @@ impl eframe::App for App {
                     ui.separator();
                 }
                 self.viewport_rect = ui.max_rect();
+                self.image_viewport_rect = self.compute_image_viewport(ui.ctx());
                 match self.view {
                     View::Gallery => {
-                        // 翻图时保留上一张已经上传到 GPU 的纹理，直到新图准备好后
-                        // 再原子替换。否则这里先画 spinner 会把图片区域清成背景色，
-                        // 在全屏黑色背景下就会产生明显的黑屏闪烁。
-                        if (self.loading || self.gallery.scanning()) && self.loaded.is_none() {
-                            ui.centered_and_justified(|ui| {
-                                ui.spinner();
-                                ui.label(self.lang.tr(K::Loading));
-                            });
-                        } else if self.load_error {
+                        // 翻图时保留上一张已经上传到 GPU 的纹理，直到新图准备好后再原子替换。
+                        // 从图片墙打开且仍在解码时，优先画目标图的缩略图占位，避免黑底 spinner。
+                        if self.load_error {
                             ui.centered_and_justified(|ui| {
                                 ui.colored_label(self.pal.error, self.lang.tr(K::LoadFailed));
                             });
-                        } else if self.loaded.is_none() {
-                            ui.centered_and_justified(|ui| {
-                                ui.label(self.lang.tr(K::NoImages));
-                            });
-                        } else {
+                        } else if self.loaded.is_some() {
                             self.render_image(ui);
+                        } else if !self.render_placeholder_image(ui) {
+                            ui.centered_and_justified(|ui| {
+                                if self.loading || self.gallery.scanning() {
+                                    ui.spinner();
+                                    ui.label(self.lang.tr(K::Loading));
+                                } else {
+                                    ui.label(self.lang.tr(K::NoImages));
+                                }
+                            });
                         }
                     }
                     View::Wall => {
@@ -4222,19 +4278,10 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::Title(title));
         }
 
-        // 应用上一帧请求的原生窗口全屏状态。若这一帧用户又反向切换，
-        // 放弃过时请求，让新的请求再等待一帧，避免连续调整窗口造成闪烁。
-        if let Some(fullscreen) = fullscreen_to_apply {
-            if fullscreen == self.fullscreen {
-                // 进入全屏前目标图必须已经在上一帧绘制过。否则继续等待，
-                // 避免解码完成/贴图上传的首帧与 Windows 窗口重配置叠在一起。
-                if fullscreen && !image_ready_at_frame_start {
-                    self.pending_fullscreen = Some(fullscreen);
-                } else if self.last_sent_fullscreen != Some(fullscreen) {
-                    self.last_sent_fullscreen = Some(fullscreen);
-                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(fullscreen));
-                }
-            }
+        // 全屏切换过渡期持续提交完整画面：覆盖异步 WM_SIZE、DWM 合成切换以及
+        // surface 错误重建导致的跳帧，避免屏幕停留在黑色/旧交换链缓冲上。稳定后自动恢复事件驱动重绘。
+        if now_time < self.fullscreen_settle_until || native_fs != self.fullscreen {
+            ctx.request_repaint();
         }
 
         // 请求重绘（幻灯片/状态栏动画/缩略图生成中需要）

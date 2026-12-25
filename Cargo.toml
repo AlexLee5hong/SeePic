@@ -6,8 +6,11 @@ description = "A fast, simple image viewer rewritten in Rust (qimgv-inspired)"
 license = "MIT"
 
 [dependencies]
-eframe = { version = "0.29", default-features = false, features = ["glow", "wgpu", "default_fonts"] }
+eframe = { version = "0.29", default-features = false, features = ["wgpu", "default_fonts"] }
 egui = "0.29"
+# eframe/egui-wgpu 以 default-features = false 引入 wgpu，Windows 下只会默认编译 Vulkan 后端。
+# 显式开启 dx12，使 main.rs 中的 supported_backends = DX12 生效（DXGI D3D12 交换链在全屏切换时比 AMD/Windows Vulkan 更稳定）。
+wgpu = { version = "22.1", default-features = false, features = ["dx12", "wgsl"] }
 image = { version = "0.25", default-features = false, features = [
     "jpeg", "png", "gif", "webp", "bmp", "tiff", "ico", "hdr",
 ] }

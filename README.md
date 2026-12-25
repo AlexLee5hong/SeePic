@@ -223,7 +223,7 @@ Version 0.4.0 roughly halved memory use:
 | Single 6400×4000 JPEG | ~294 MB WS / ~327 MB private | ~123 MB WS / ~158 MB private |
 | Release binary | 9.2 MB | ~8.0 MB |
 
-The gains come from scaled JPEG decoding, EXIF orientation applied directly to RGBA bytes, zero-copy byte-to-`Color32` conversion, a 240-entry thumbnail LRU, static font embedding, and one-time visual setup. On AMD systems roughly 44 MB of private memory is OpenGL driver overhead — effectively the floor for the egui + glow backend.
+The gains come from scaled JPEG decoding, EXIF orientation applied directly to RGBA bytes, zero-copy byte-to-`Color32` conversion, a 240-entry thumbnail LRU, static font embedding, and one-time visual setup. (The memory figures above were measured on the earlier egui + glow backend; the app now uses the WGPU renderer exclusively.)
 
 ## Tests
 

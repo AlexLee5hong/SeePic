@@ -612,6 +612,23 @@ impl ThumbCache {
         self.cache.get(&key)
     }
 
+    /// 非阻塞读取指定路径已缓存的最大尺寸缩略图（用于进入全屏时解码期间的占位显示）。
+    /// 返回克隆的 TextureHandle（引用计数保护，不会被 LRU 淘汰释放），不触发后台生成。
+    pub fn peek_any(&mut self, path: &Path) -> Option<TextureHandle> {
+        let best_key = self
+            .cache
+            .keys()
+            .filter(|k| &k.path == path)
+            .max_by_key(|k| k.size)
+            .cloned()?;
+        if let Some(pos) = self.order.iter().position(|k| k == &best_key) {
+            if let Some(k) = self.order.remove(pos) {
+                self.order.push_back(k);
+            }
+        }
+        self.cache.get(&best_key).cloned()
+    }
+
     /// 使某张图片的所有尺寸缩略图失效（图片被编辑/替换后调用）。
     /// 已在后台处理中的旧任务结果会因文件时间戳不匹配而在 poll 中被丢弃。
     pub fn invalidate(&mut self, path: &Path) {
