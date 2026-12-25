@@ -1618,16 +1618,14 @@ impl App {
         }
         // 全屏时 Esc 始终优先退出，不受输入框或面板焦点影响。
         if self.fullscreen && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            let was_gallery = self.view == View::Gallery;
             self.set_fullscreen(false);
             self.view = View::Wall;
             self.slideshow = false;
             self.edit_mode = EditMode::None;
             self.panel = Panel::None;
             self.wall_band = None;
-            if was_gallery {
-                self.sync_wall_selection_to_current();
-            }
+            self.wall_scroll_pending = true;
+            self.sync_wall_selection_to_current();
             return;
         }
         if ctx.wants_keyboard_input() {
@@ -1920,6 +1918,7 @@ impl App {
                 self.slideshow = false;
                 self.panel = Panel::None;
                 self.wall_band = None;
+                self.wall_scroll_pending = true;
                 self.sync_wall_selection_to_current();
             } else {
                 self.set_fullscreen(true);

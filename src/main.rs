@@ -51,6 +51,9 @@ fn main() {
 
     let native_options = eframe::NativeOptions {
         viewport,
+        // WGPU 不复用 OpenGL 的窗口表面状态，规避 Windows 全屏切换后
+        // 部分显卡驱动在鼠标触发重绘时出现的横向黑斑。
+        renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
 
