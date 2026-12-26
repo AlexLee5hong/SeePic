@@ -564,6 +564,9 @@ impl ThumbCache {
                         color,
                         options,
                     );
+                    // 本帧刚上传的纹理标记为 wanted，避免在同一 poll 循环里被 LRU 淘汰
+                    // 造成同一帧内 set + free（会触发 wgpu Queue::submit 纹理已销毁错误）
+                    self.wanted.insert(key.clone());
                     self.cache.insert(key.clone(), tex);
                     self.order.push_back(key);
                     self.evict_if_needed();

@@ -31,18 +31,21 @@ const SCALES: &[JpegScale] = &[
     JpegScale::SevenEighths,
 ];
 
-/// 选出能把最长边压到 >= cap 的最小缩放档位（即最省内存且仍不低于目标尺寸）
+/// 选出不超过 cap（且最接近 cap）的最大缩放档位。
+/// 纹理最长边绝不能超过 wgpu 设备的 max_texture_dimension_2d（8192），
+/// 否则 `create_texture` 会触发 wgpu 校验错误并在 `panic = "abort"` 下直接退出进程。
 fn pick_scale(max_side: u32, cap: u32) -> Option<JpegScale> {
     if max_side <= cap {
         return None;
     }
-    for &s in SCALES {
+    for &s in SCALES.iter().rev() {
         let out = (max_side as u64 * s.numerator() as u64).div_ceil(s.denominator() as u64);
-        if out >= cap as u64 {
+        if out <= cap as u64 {
             return Some(s);
         }
     }
-    None
+    // 极端超大图（连 1/8 档都超过 cap）：先用最小档位解码，解码后再缩小到 cap 内
+    Some(JpegScale::Eighth)
 }
 
 /// 读取文件头判断是否为 JPEG（SOI + 标记 0xFF）
@@ -100,7 +103,20 @@ pub fn decode_for_display(
 ) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
     if is_jpeg_file(path) {
         if let Ok(bytes) = std::fs::read(path) {
-            if let Ok((w, h, ow, oh, mut px)) = decode_jpeg_rgba(&bytes, MAX_DISPLAY_SIDE) {
+            if let Ok((w, h, ow, oh, px)) = decode_jpeg_rgba(&bytes, MAX_DISPLAY_SIDE) {
+                let (w, h, px) = if w.max(h) > MAX_DISPLAY_SIDE {
+                    // 兜底：任何情况下送入 GPU 的纹理边长都不超过上限
+                    let raw_img = image::RgbaImage::from_raw(w, h, px)
+                        .ok_or_else(|| "JPEG 像素尺寸与缓冲不匹配".to_string())?;
+                    let img = image::DynamicImage::ImageRgba8(raw_img);
+                    let resized = img.resize(MAX_DISPLAY_SIDE, MAX_DISPLAY_SIDE, FilterType::Triangle);
+                    let rgba = resized.into_rgba8();
+                    let dims = rgba.dimensions();
+                    (dims.0, dims.1, rgba.into_raw())
+                } else {
+                    (w, h, px)
+                };
+                let mut px = px;
                 let (tw, th) = apply_orientation_rgba(w, h, &mut px, orientation);
                 // 原始尺寸同样按方向交换宽高
                 let (ow, oh) = if orientation >= 5 && orientation <= 8 {
@@ -323,12 +339,13 @@ mod tests {
     }
 
     #[test]
-    fn pick_scale_never_undershoots_cap() {
-        // 6400 → 目标 2048：Half(3200) 仍超、Quarter(1600) 太小 → ThreeEighths(2400)
-        assert_eq!(pick_scale(6400, 2048), Some(JpegScale::ThreeEighths));
+    fn pick_scale_never_exceeds_cap() {
+        // 6400 → 上限 2048：ThreeEighths(2400) 超限，选不超过上限的 Quarter(1600)
+        assert_eq!(pick_scale(6400, 2048), Some(JpegScale::Quarter));
         assert_eq!(pick_scale(2048, 2048), None);
         assert_eq!(pick_scale(1024, 2048), None);
-        assert_eq!(pick_scale(3840, 2048), Some(JpegScale::FiveEighths));
+        // 3840 → 上限 2048：Half(1920) 不超过 2048
+        assert_eq!(pick_scale(3840, 2048), Some(JpegScale::Half));
     }
 
     #[test]
@@ -349,10 +366,11 @@ mod tests {
     fn pick_scale_large_cap_keeps_full_quality_for_photos() {
         // 24MP 照片在 8192 上限下直接全尺寸解码，不再降档
         assert_eq!(pick_scale(6000, MAX_DISPLAY_SIDE), None);
-        // 上亿像素全景仍会降到不超上限的最高档
+        // 上亿像素全景必须降到不超过纹理上限（8192）的最高档
         let s = pick_scale(20000, MAX_DISPLAY_SIDE).unwrap();
-        let out = (20000 * s.numerator() / s.denominator()) as u32;
-        assert!(out >= MAX_DISPLAY_SIDE && out <= MAX_DISPLAY_SIDE * 2);
+        let out = (20000 * s.numerator()).div_ceil(s.denominator()) as u32;
+        assert!(out <= MAX_DISPLAY_SIDE, "scale output {out} exceeds cap");
+        assert!(out >= MAX_DISPLAY_SIDE / 2, "scale output {out} too small");
     }
 
     #[test]

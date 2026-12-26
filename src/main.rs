@@ -25,6 +25,8 @@ const CN_FONT_BYTES: &[u8] = include_bytes!("../assets/ui_font_gb.ttf");
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/seepic-256.png");
 
 fn main() {
+    install_panic_logger();
+
     // 命令行参数：第一个非开关参数视为要打开的图片/目录路径
     let mut initial_path: Option<String> = None;
     for arg in std::env::args().skip(1) {
@@ -101,6 +103,50 @@ fn main() {
         eprintln!("运行失败: {e}");
         std::process::exit(1);
     }
+}
+
+/// GUI 子系统下 stderr 不可见，且 release 配置了 panic = "abort"；
+/// 把 panic 信息落盘到 %LOCALAPPDATA%\SeePic\seepic-panic.log，便于定位偶发崩溃原因。
+fn install_panic_logger() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let dir = directories::ProjectDirs::from("", "", "SeePic")
+            .map(|p| p.data_local_dir().to_path_buf())
+            .or_else(|| std::env::temp_dir().into());
+        if let Some(dir) = dir {
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("seepic-panic.log");
+            let needs_truncate = std::fs::metadata(&path)
+                .map(|m| m.len() > 512 * 1024)
+                .unwrap_or(false);
+            let mut file = std::fs::OpenOptions::new();
+            file.create(true).write(true);
+            if needs_truncate {
+                file.truncate(true);
+            } else {
+                file.append(true);
+            }
+            use std::io::Write;
+            if let Ok(mut f) = file.open(&path) {
+                let payload = info
+                    .payload()
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.as_str()))
+                    .unwrap_or("<non-string panic>");
+                let loc = info
+                    .location()
+                    .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                    .unwrap_or_else(|| "unknown location".to_string());
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let _ = writeln!(f, "[{ts}] thread={} loc={loc}\n  {payload}", std::thread::current().name().unwrap_or("<unnamed>"));
+            }
+        }
+        default_hook(info);
+    }));
 }
 
 /// 注册内置中文字体（静态子集），找不到字形时回退到 egui 默认字体

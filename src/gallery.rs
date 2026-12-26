@@ -1237,6 +1237,7 @@ mod tests {
             folder_order: FolderOrder::First,
             meta: HashMap::new(),
             wall_order: Vec::new(),
+            worker: None,
         }
     }
 

@@ -4,7 +4,9 @@ use crate::config::{
 use crate::file_ops::{self, MoveError, MoveItem};
 use crate::gallery::{sibling_dir_with_images, Gallery, WallEntry};
 use crate::i18n::{Lang, K};
-use crate::loader::{image_texture_options, ImageLoadParams, ImageLoader, ImagePrefetcher, Loaded};
+use crate::loader::{
+    image_texture_options, ImageLoadParams, ImageLoader, ImagePrefetcher, Loaded, TextureRetireQueue,
+};
 use crate::settings::{self, SettingsResult, SettingsUi};
 use crate::shortcuts::{self, Action};
 use crate::sidebar::SidebarState;
@@ -141,6 +143,8 @@ pub struct App {
     /// 侧边栏是否可见
     show_sidebar: bool,
     loaded: Option<Loaded>,
+    /// 换图/清空时替换下来的主图纹理延迟释放队列（避免 GPU 未提交写入引用已销毁纹理）
+    retired_textures: TextureRetireQueue,
     loading: bool,
     load_error: bool,
 
@@ -291,6 +295,7 @@ impl App {
             sidebar_state: SidebarState::default(),
             show_sidebar: true,
             loaded: None,
+            retired_textures: TextureRetireQueue::new(),
             loading: false,
             load_error: false,
             fit_mode: FitMode::Window,
@@ -419,7 +424,7 @@ impl App {
         let path = match self.gallery.current() {
             Some(p) => p.clone(),
             None => {
-                self.loaded = None;
+                self.replace_loaded(None);
                 self.loading = false;
                 self.load_error = false;
                 return;
@@ -428,7 +433,7 @@ impl App {
         let params = self.load_params();
         // 悬停时已经预加载好全屏纹理：直接切换，避免解码等待和先显示低清图的拉伸感
         if let Some(loaded) = self.prefetcher.take(&path, params) {
-            self.loaded = Some(loaded);
+            self.replace_loaded(Some(loaded));
             self.loading_placeholder = None;
             self.loading = false;
             self.load_error = false;
@@ -442,6 +447,13 @@ impl App {
         self.load_error = false;
         self.loader.request(path, cc.clone(), params);
         self.reset_view_state();
+    }
+
+    /// 替换当前主图纹理；旧纹理放入延迟释放队列，避免在 GPU 尚未完成提交时销毁
+    fn replace_loaded(&mut self, next: Option<Loaded>) {
+        if let Some(old) = std::mem::replace(&mut self.loaded, next) {
+            self.retired_textures.push(old.texture, old.width, old.height);
+        }
     }
 
     fn reset_view_state(&mut self) {
@@ -462,7 +474,7 @@ impl App {
         };
         let params = self.load_params();
         if let Some(loaded) = self.prefetcher.take(&path, params) {
-            self.loaded = Some(loaded);
+            self.replace_loaded(Some(loaded));
             self.loading_placeholder = None;
             self.loading = false;
             self.load_error = false;
@@ -491,12 +503,12 @@ impl App {
 
     /// 轮询加载结果
     fn poll_loader(&mut self, cc: &Context) {
-        match self.loader.poll() {
+        match self.loader.poll(cc) {
             Some(loaded) => {
                 if self.view != View::Gallery || self.gallery.current() != Some(&loaded.path) {
                     return;
                 }
-                self.loaded = Some(loaded);
+                self.replace_loaded(Some(loaded));
                 self.loading_placeholder = None;
                 self.loading = false;
                 self.load_error = false;
@@ -507,7 +519,7 @@ impl App {
                 if self.loading && self.loader.failed() {
                     self.loading = false;
                     self.load_error = true;
-                    self.loaded = None;
+                    self.replace_loaded(None);
                     cc.request_repaint();
                 }
             }
@@ -657,7 +669,7 @@ impl App {
         self.slideshow = false;
         self.slideshow_timer = 0.0;
         self.view = View::Wall;
-        self.loaded = None;
+        self.replace_loaded(None);
         self.loading_placeholder = None;
         self.loading = false;
         self.load_error = false;
@@ -714,7 +726,7 @@ impl App {
             .as_ref()
             .is_some_and(|l| changed.iter().any(|p| p == &l.path))
         {
-            self.loaded = None;
+            self.replace_loaded(None);
         }
         if self.view == View::Gallery {
             let current = self.gallery.current().cloned();
@@ -751,7 +763,7 @@ impl App {
         self.drag_drop_target = None;
         self.wall_band = None;
         self.sync_wall_selection_to_current();
-        self.loaded = None;
+        self.replace_loaded(None);
         self.loading_placeholder = None;
         self.loading = false;
         self.load_error = false;
@@ -829,7 +841,7 @@ impl App {
         if need_load {
             // 从图片墙打开新图片时，若已有的是上一张旧图，先用目标图的缩略图占位，
             // 避免先闪现一张无关旧图再切换。翻页导航不走 open_single，仍保留旧图。
-            self.loaded = None;
+            self.replace_loaded(None);
             self.load_current(cc);
         }
     }
@@ -1064,7 +1076,7 @@ impl App {
                         self.sidebar_state.invalidate_dir(path);
                     }
                     if self.loaded.as_ref().is_some_and(|l| l.path == *path) {
-                        self.loaded = None;
+                        self.replace_loaded(None);
                         self.loading = false;
                         self.load_error = false;
                         removed_loaded = true;
@@ -1205,7 +1217,7 @@ impl App {
                             self.gallery.rescan();
                             self.prune_wall_selection();
                             if self.loaded.as_ref().is_some_and(|l| l.path == path) {
-                                self.loaded = None;
+                                self.replace_loaded(None);
                                 self.loading = false;
                                 self.load_error = false;
                             }
@@ -1293,7 +1305,7 @@ impl App {
                     self.wall_selection_anchor = None;
                 }
                 if self.loaded.as_ref().is_some_and(|l| l.path == *source) {
-                    self.loaded = None;
+                    self.replace_loaded(None);
                     self.loading = false;
                     self.load_error = false;
                     moved_loaded = true;
@@ -1375,7 +1387,7 @@ impl App {
         self.view = View::Gallery;
         self.slideshow = false;
         self.slideshow_timer = 0.0;
-        self.loaded = None;
+        self.replace_loaded(None);
         self.loading = false;
         self.load_error = false;
         self.edit_mode = EditMode::None;
@@ -1481,7 +1493,7 @@ impl App {
                     self.sidebar_state.invalidate_dir(parent);
                 }
                 if self.loaded.as_ref().is_some_and(|l| l.path == *path) {
-                    self.loaded = None;
+                    self.replace_loaded(None);
                     self.loading = false;
                     self.load_error = false;
                 }
@@ -3881,7 +3893,7 @@ impl App {
 
         let new_params = self.load_params();
         if new_params != old_params {
-            self.loaded = None;
+            self.replace_loaded(None);
             if self.view == View::Gallery && !self.gallery.files.is_empty() {
                 self.load_current(ctx);
             }
@@ -3909,6 +3921,7 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.retired_textures.flush();
         let now_time = ctx.input(|i| i.time);
         let native_fs = ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
 
@@ -3964,7 +3977,7 @@ impl eframe::App for App {
         let prefetch_params = self.load_params();
         let loaded_path = self.loaded.as_ref().map(|l| l.path.clone());
         self.prefetcher
-            .poll(prefetch_params, loaded_path.as_deref());
+            .poll(ctx, prefetch_params, loaded_path.as_deref());
         self.adopt_prefetched_if_loading(ctx);
 
         // 首帧：若以单图视图启动（命令行传了图片文件），加载该图片
