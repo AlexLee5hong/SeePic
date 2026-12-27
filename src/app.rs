@@ -1,5 +1,6 @@
 use crate::config::{
-    Config, FolderOrder, GroupBy, NavMode, SortDirection, SortField, SortMode, WallViewMode,
+    Config, FolderOrder, GroupBy, NavMode, SessionState, SortDirection, SortField, SortMode,
+    WallViewMode,
 };
 use crate::file_ops::{self, MoveError, MoveItem};
 use crate::gallery::{sibling_dir_with_images, Gallery, WallEntry};
@@ -199,6 +200,8 @@ pub struct App {
     viewport_rect: Rect,
     /// 图片墙视图下把当前选中缩略图滚动到可见区域
     wall_scroll_pending: bool,
+    /// 启动时待恢复的上次关闭滚动位置（等待后台目录扫描完成后再应用）
+    wall_restore_offset: Option<f32>,
     /// 图片墙滚动位置与方向（用于可见优先排序和预加载）
     wall_scroll_offset: Vec2,
     wall_scroll_dir: f32,
@@ -265,7 +268,17 @@ impl App {
         shortcuts::sanitize_config(&mut config);
         let lang = Lang::from_config(&config.language);
         let pal = Palette::from_config(&config);
-        let (dir, file) = resolve_initial_path(initial_path.as_deref());
+        // 未通过命令行显式指定路径时，恢复上次关闭的目录和滚动位置。
+        let session = SessionState::load();
+        let restore_session = initial_path.is_none()
+            && !session.last_dir.is_empty()
+            && Path::new(&session.last_dir).is_dir();
+        let (dir, file) = if restore_session {
+            (PathBuf::from(&session.last_dir), None)
+        } else {
+            resolve_initial_path(initial_path.as_deref())
+        };
+        let wall_restore_offset = restore_session.then_some(session.wall_scroll_offset);
         let mut gallery = Gallery::background(dir, config.sort_settings());
         if let Some(f) = &file {
             if let Some(pos) = gallery.files.iter().position(|p| p == f) {
@@ -338,7 +351,8 @@ impl App {
             cached_pixels_per_point: 0.0,
             viewport_rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0)),
             wall_scroll_pending: false,
-            wall_scroll_offset: Vec2::ZERO,
+            wall_restore_offset,
+            wall_scroll_offset: Vec2::new(0.0, wall_restore_offset.unwrap_or(0.0)),
             wall_scroll_dir: 0.0,
             wall_preload_at: f64::INFINITY,
             thumb_wants: Vec::new(),
@@ -685,10 +699,24 @@ impl App {
         self.pan = Vec2::ZERO;
         self.fit_mode = FitMode::Window;
         self.wall_scroll_pending = false;
+        self.wall_restore_offset = None;
         self.sort_menu_open = false;
         self.sort_submenu = SortSubmenu::None;
         self.wall_image_hits.clear();
         self.reset_thumb_scroll();
+    }
+
+    /// 保存关闭时的目录与图片墙滚动位置，供下次无命令行参数启动时恢复。
+    fn save_session(&self) {
+        let offset = self
+            .wall_restore_offset
+            .unwrap_or(self.wall_scroll_offset.y)
+            .max(0.0);
+        SessionState {
+            last_dir: self.gallery.dir.to_string_lossy().into_owned(),
+            wall_scroll_offset: offset,
+        }
+        .save();
     }
 
     /// 切换目录后重置缩略图滚动/预加载状态，并允许重试之前失败的文件。
@@ -779,6 +807,7 @@ impl App {
         self.pan = Vec2::ZERO;
         self.fit_mode = FitMode::Window;
         self.wall_scroll_pending = true;
+        self.wall_restore_offset = None;
         self.wall_image_hits.clear();
         self.reset_thumb_scroll();
         if was_gallery {
@@ -1404,6 +1433,7 @@ impl App {
         self.sort_menu_open = false;
         self.sort_submenu = SortSubmenu::None;
         self.wall_scroll_pending = false;
+        self.wall_restore_offset = None;
         self.reset_thumb_scroll();
         self.load_current(cc);
     }
@@ -2937,6 +2967,9 @@ impl App {
         let lang = self.lang;
         let pal = self.pal;
         if self.gallery.files.is_empty() && self.gallery.folders.is_empty() {
+            if !self.gallery.scanning() {
+                self.wall_restore_offset = None;
+            }
             self.wall_band = None;
             self.wall_image_hits.clear();
             ui.centered_and_justified(|ui| {
@@ -3031,7 +3064,13 @@ impl App {
         let total_h = y;
 
         let current = self.gallery.index;
-        let scroll_pending = self.wall_scroll_pending;
+        // 等后台扫描结果生成完整图片墙后再一次性设置滚动偏移，避免空列表阶段被钳制回 0。
+        let restore_offset = if wall_len > 0 && !self.gallery.scanning() {
+            self.wall_restore_offset.take()
+        } else {
+            None
+        };
+        let scroll_pending = self.wall_scroll_pending && restore_offset.is_none();
         let mut clicked: Option<usize> = None;
         let mut double_clicked = false;
         let mut hovered_index: Option<usize> = None;
@@ -3056,11 +3095,15 @@ impl App {
         let mut image_hits: Vec<WallImageHit> = Vec::new();
         let now = cc.input(|i| i.time);
 
-        let scroll_out = ScrollArea::vertical()
+        let mut scroll_area = ScrollArea::vertical()
             .id_salt(("wall", self.gallery.dir.clone()))
             .auto_shrink([false, false])
-            .drag_to_scroll(false)
-            .show(ui, |ui| {
+            .drag_to_scroll(false);
+        if let Some(offset) = restore_offset {
+            scroll_area = scroll_area.vertical_scroll_offset(offset);
+            self.wall_scroll_pending = false;
+        }
+        let scroll_out = scroll_area.show(ui, |ui| {
                 let (content_rect, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), total_h), Sense::hover());
                 let x0 = content_rect.min.x + ((content_rect.width() - grid_w) / 2.0).max(0.0);
@@ -3928,6 +3971,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self) {
+        self.save_session();
+    }
+
     /// 全屏切换和窗口尺寸调整期间，Windows 可能短暂展示刚清空的渲染表面。
     /// 使用不透明清屏色，避免默认半透明清屏与桌面合成造成黑闪。
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -3955,7 +4002,7 @@ impl eframe::App for App {
             // 每次窗口尺寸变化（含全屏切换的连续 WM_SIZE）后延长一小段补帧窗口，
             // 确保 ResizeBuffers 重建交换链或丢帧后立刻有新画面覆盖黑缓冲。
             self.fullscreen_settle_until = self.fullscreen_settle_until.max(now_time + 0.3);
-            if self.view == View::Wall {
+            if self.view == View::Wall && self.wall_restore_offset.is_none() {
                 self.wall_scroll_pending = true;
             }
             ctx.request_repaint();

@@ -378,11 +378,58 @@ impl Default for Config {
     }
 }
 
-fn config_path() -> PathBuf {
+fn config_dir() -> PathBuf {
     directories::ProjectDirs::from("", "", "SeePic")
         .map(|p| p.config_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("config.json")
+}
+
+fn config_path() -> PathBuf {
+    config_dir().join("config.json")
+}
+
+fn session_path() -> PathBuf {
+    config_dir().join("session.json")
+}
+
+/// 上次关闭时的浏览状态（目录与图片墙滚动位置），与偏好设置分开保存。
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SessionState {
+    pub last_dir: String,
+    pub wall_scroll_offset: f32,
+}
+
+impl SessionState {
+    pub fn load() -> Self {
+        let mut session = fs::read_to_string(session_path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+            .unwrap_or_default();
+        session.sanitize();
+        session
+    }
+
+    pub fn sanitize(&mut self) {
+        if self.last_dir.trim().is_empty() {
+            self.last_dir.clear();
+        }
+        self.wall_scroll_offset = if self.wall_scroll_offset.is_finite() {
+            self.wall_scroll_offset.max(0.0)
+        } else {
+            0.0
+        };
+    }
+
+    pub fn save(&self) {
+        let path = session_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(s) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(&path, s);
+        }
+    }
 }
 
 impl Config {
