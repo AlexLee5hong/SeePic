@@ -14,6 +14,8 @@ mod shortcuts;
 mod sidebar;
 mod theme;
 mod thumbs;
+#[cfg(windows)]
+mod win_cursor;
 
 use eframe::egui;
 

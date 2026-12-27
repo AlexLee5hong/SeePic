@@ -223,6 +223,9 @@ pub struct App {
     fullscreen_settle_until: f64,
     /// 全屏左键平移是否已解锁（双击进入全屏后需先松开左键，避免残余按键位移触发平移偏移）。
     primary_pan_armed: bool,
+    /// Windows 自定义闭合小手光标（winit 默认 Grabbing 在四向箭头上，参考 qimgv 改为抓握手型）。
+    #[cfg(windows)]
+    win_cursor: Option<crate::win_cursor::ClosedHandCursor>,
     /// 解码等待期间使用的目标图片缩略图占位纹理（避免全屏黑底 spinner）。
     loading_placeholder: Option<TextureHandle>,
     /// 图片布局使用的视口矩形（全屏期间对齐目标显示器尺寸，消除过渡帧黑边跳变）。
@@ -346,6 +349,8 @@ impl App {
             last_sent_fullscreen: Some(false),
             fullscreen_settle_until: 0.0,
             primary_pan_armed: true,
+            #[cfg(windows)]
+            win_cursor: None,
             loading_placeholder: None,
             image_viewport_rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0)),
             last_title: String::new(),
@@ -1923,6 +1928,18 @@ impl App {
         self.fit_mode = FitMode::Actual;
     }
 
+    /// 设置平移时的手型光标：Windows 使用自定义抓握小手，其余平台回退到 Grabbing。
+    fn set_grab_cursor(&mut self, ctx: &Context, active: bool) {
+        #[cfg(windows)]
+        if let Some(cursor) = &mut self.win_cursor {
+            cursor.set_grabbing(active);
+            return;
+        }
+        if active {
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+        }
+    }
+
     /// 处理鼠标：拖动平移、双击全屏、裁剪框选
     fn handle_pointer(&mut self, ctx: &Context) {
         if self.view != View::Gallery
@@ -1935,6 +1952,7 @@ impl App {
                     .is_some_and(|p| self.viewport_rect.contains(p))
             })
         {
+            self.set_grab_cursor(ctx, false);
             return;
         }
         // 平移图片：右键始终可拖动；全屏浏览时左键也用于平移，
@@ -1962,8 +1980,9 @@ impl App {
                 self.pan += delta;
                 self.fit_mode = FitMode::Actual;
             }
-            ctx.set_cursor_icon(CursorIcon::Grabbing);
         }
+        // 退出全屏或进入非平移状态后需同步恢复普通箭头
+        self.set_grab_cursor(ctx, panning && self.fullscreen);
         // 双击图片进入全屏；全屏浏览时再次双击退出全屏并返回图片墙
         if self.edit_mode == EditMode::None
             && ctx.input(|i| i.pointer.button_double_clicked(PointerButton::Primary))
@@ -3952,6 +3971,11 @@ impl eframe::App for App {
         // 处理输入事件
         self.handle_key_events(ctx);
         self.handle_scroll(ctx);
+        #[cfg(windows)]
+        if self.win_cursor.is_none() {
+            self.win_cursor = crate::win_cursor::ClosedHandCursor::install(_frame);
+        }
+
         // 图片墙双击图片：先切到全屏单图（在绘制图片墙之前切换，避免首帧画出旧视图）
         let opened_from_wall = self.handle_wall_image_double_click(ctx);
         if !opened_from_wall {
