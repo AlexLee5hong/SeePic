@@ -738,10 +738,12 @@ fn file_types_page(ui: &mut Ui, lang: Lang, pal: &Palette, st: &mut SettingsUi) 
         });
         ui.add_space(6.0);
 
+        // 为 ui.horizontal 的列间距预留宽度，避免三列总宽超过可用宽度触发窗口每帧扩张
         let avail_w = ui.available_width().max(320.0);
+        let col_spacing = ui.spacing().item_spacing.x * 2.0;
         let ext_w = 110.0_f32;
         let fmt_w = (avail_w * 0.26).clamp(110.0, 170.0);
-        let status_w = (avail_w - ext_w - fmt_w).max(100.0);
+        let status_w = (avail_w - ext_w - fmt_w - col_spacing).max(100.0);
 
         let text_cell = |ui: &mut Ui, width: f32, text: RichText| -> Response {
             ui.allocate_ui_with_layout(
