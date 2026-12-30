@@ -16,6 +16,7 @@ use eframe::egui::*;
 pub enum PrefTab {
     #[default]
     General,
+    FileTypes,
     Appearance,
     Scaling,
     Controls,
@@ -24,8 +25,9 @@ pub enum PrefTab {
 }
 
 impl PrefTab {
-    const ALL: [PrefTab; 6] = [
+    const ALL: [PrefTab; 7] = [
         PrefTab::General,
+        PrefTab::FileTypes,
         PrefTab::Appearance,
         PrefTab::Scaling,
         PrefTab::Controls,
@@ -36,6 +38,7 @@ impl PrefTab {
     fn label_key(self) -> K {
         match self {
             PrefTab::General => K::PrefGeneral,
+            PrefTab::FileTypes => K::PrefFileTypes,
             PrefTab::Appearance => K::PrefAppearance,
             PrefTab::Scaling => K::PrefScaling,
             PrefTab::Controls => K::PrefControls,
@@ -55,16 +58,32 @@ pub struct SettingsUi {
     pub capture: Option<Action>,
     /// 最近一次快捷键设置失败的本地化提示
     pub error: Option<String>,
+    /// 文件关联：与 `gallery::IMAGE_EXTS` 对应的「设为默认」勾选（点击应用/确定才写入系统）
+    pub assoc_checked: Vec<bool>,
+    /// 文件关联：各格式当前实际的默认程序状态（与 `gallery::IMAGE_EXTS` 对应）
+    pub assoc_states: Vec<crate::file_assoc::ExtAssocState>,
+    /// 文件关联：有尚未提交到系统的勾选改动
+    pub assoc_dirty: bool,
+    /// 文件关联：最近一次应用后的提示文案
+    pub assoc_notice: Option<String>,
+    /// 本次打开首选项期间是否已自动打开过系统默认应用设置（避免重复弹窗）
+    pub assoc_auto_opened: bool,
 }
 
 impl Default for SettingsUi {
     fn default() -> Self {
+        let n = crate::gallery::IMAGE_EXTS.len();
         Self {
             open: false,
             draft: Config::default(),
             tab: PrefTab::General,
             capture: None,
             error: None,
+            assoc_checked: vec![false; n],
+            assoc_states: vec![crate::file_assoc::ExtAssocState::default(); n],
+            assoc_dirty: false,
+            assoc_notice: None,
+            assoc_auto_opened: false,
         }
     }
 }
@@ -77,6 +96,19 @@ impl SettingsUi {
         self.tab = PrefTab::General;
         self.capture = None;
         self.error = None;
+        self.assoc_dirty = false;
+        self.assoc_notice = None;
+        self.assoc_auto_opened = false;
+        self.refresh_assoc_status();
+    }
+
+    /// 从系统重新读取实际默认关联状态；无未提交勾选改动时同步勾选框
+    pub fn refresh_assoc_status(&mut self) {
+        self.assoc_states = crate::file_assoc::query_associations();
+        if !self.assoc_dirty {
+            self.assoc_checked =
+                self.assoc_states.iter().map(|s| s.is_default).collect();
+        }
     }
 
     /// 放弃草稿并关闭
@@ -145,6 +177,9 @@ pub fn show(
                                             st.tab = tab;
                                             st.capture = None;
                                             st.error = None;
+                                            if tab == PrefTab::FileTypes {
+                                                st.refresh_assoc_status();
+                                            }
                                         }
                                     }
                                 }
@@ -166,6 +201,9 @@ pub fn show(
                                         match st.tab {
                                             PrefTab::General => {
                                                 general_page(ui, lang, pal, &mut st.draft)
+                                            }
+                                            PrefTab::FileTypes => {
+                                                file_types_page(ui, lang, pal, st)
                                             }
                                             PrefTab::Appearance => {
                                                 appearance_page(ui, lang, pal, &mut st.draft)
@@ -216,10 +254,12 @@ pub fn show(
                     .fill(pal.accent)
                     .min_size(btn_size);
                     if ui.add(ok).clicked() {
+                        apply_file_assoc(st);
                         result = SettingsResult::Ok;
                     }
                     let apply = Button::new(lang.tr(K::Apply)).min_size(btn_size);
                     if ui.add(apply).clicked() {
+                        apply_file_assoc(st);
                         result = SettingsResult::Apply;
                     }
                     let cancel = Button::new(lang.tr(K::Cancel)).min_size(btn_size);
@@ -246,6 +286,7 @@ pub fn show(
 #[derive(Clone, Copy)]
 enum NavIcon {
     General,
+    FileTypes,
     Appearance,
     Scaling,
     Controls,
@@ -257,6 +298,7 @@ impl PrefTab {
     fn icon(self) -> NavIcon {
         match self {
             PrefTab::General => NavIcon::General,
+            PrefTab::FileTypes => NavIcon::FileTypes,
             PrefTab::Appearance => NavIcon::Appearance,
             PrefTab::Scaling => NavIcon::Scaling,
             PrefTab::Controls => NavIcon::Controls,
@@ -324,6 +366,29 @@ fn draw_nav_icon(p: &Painter, c: Pos2, icon: NavIcon, color: Color32) {
                     };
                 p.circle_filled(pos2(kx, *y), 2.0, color);
             }
+        }
+        NavIcon::FileTypes => {
+            // 带折角的图片文件图标（纯矢量绘制）
+            let outline = vec![
+                pos2(c.x - 6.0, c.y - 8.0),
+                pos2(c.x + 2.5, c.y - 8.0),
+                pos2(c.x + 7.0, c.y - 3.5),
+                pos2(c.x + 7.0, c.y + 8.0),
+                pos2(c.x - 6.0, c.y + 8.0),
+            ];
+            p.add(Shape::closed_line(outline, s));
+            p.line_segment([pos2(c.x + 2.5, c.y - 8.0), pos2(c.x + 2.5, c.y - 3.5)], s);
+            p.line_segment([pos2(c.x + 2.5, c.y - 3.5), pos2(c.x + 7.0, c.y - 3.5)], s);
+            p.circle_filled(pos2(c.x - 2.2, c.y - 0.6), 1.0, color);
+            p.add(Shape::line(
+                vec![
+                    pos2(c.x - 3.5, c.y + 4.5),
+                    pos2(c.x - 0.8, c.y + 1.2),
+                    pos2(c.x + 1.2, c.y + 3.0),
+                    pos2(c.x + 3.2, c.y + 1.2),
+                ],
+                s,
+            ));
         }
         NavIcon::Appearance => {
             // 半明半暗圆（主题）
@@ -636,6 +701,185 @@ fn path_to_dest_string(dir: &std::path::Path) -> String {
         }
     }
     dir.display().to_string()
+}
+
+// ───────────────────────────── 文件关联 ─────────────────────────────
+
+fn file_types_page(ui: &mut Ui, lang: Lang, pal: &Palette, st: &mut SettingsUi) {
+    use crate::gallery::IMAGE_EXTS;
+    group(ui, pal, lang.tr(K::PrefFileTypes), |ui| {
+        ui.add(
+            Label::new(
+                RichText::new(lang.tr(K::AssocHint))
+                    .small()
+                    .color(pal.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(6.0);
+
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(lang.tr(K::AssocSelectAll)).clicked() {
+                st.assoc_checked.fill(true);
+                st.assoc_dirty = true;
+            }
+            if ui.button(lang.tr(K::AssocSelectNone)).clicked() {
+                st.assoc_checked.fill(false);
+                st.assoc_dirty = true;
+            }
+            ui.separator();
+            if ui.button(lang.tr(K::AssocOpenSystemSettings)).clicked() {
+                crate::file_assoc::open_system_default_apps();
+            }
+            if ui.button(lang.tr(K::AssocRefresh)).clicked() {
+                st.refresh_assoc_status();
+                st.assoc_notice = None;
+            }
+        });
+        ui.add_space(6.0);
+
+        let avail_w = ui.available_width().max(320.0);
+        let ext_w = 110.0_f32;
+        let fmt_w = (avail_w * 0.26).clamp(110.0, 170.0);
+        let status_w = (avail_w - ext_w - fmt_w).max(100.0);
+
+        let text_cell = |ui: &mut Ui, width: f32, text: RichText| -> Response {
+            ui.allocate_ui_with_layout(
+                vec2(width, 22.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_width(width);
+                    ui.set_max_width(width);
+                    ui.add(Label::new(text).truncate())
+                },
+            )
+            .inner
+        };
+
+        ui.horizontal(|ui| {
+            text_cell(
+                ui,
+                ext_w,
+                RichText::new(lang.tr(K::AssocColExtension))
+                    .strong()
+                    .color(pal.muted),
+            );
+            text_cell(
+                ui,
+                fmt_w,
+                RichText::new(lang.tr(K::AssocColFormat))
+                    .strong()
+                    .color(pal.muted),
+            );
+            text_cell(
+                ui,
+                status_w,
+                RichText::new(lang.tr(K::AssocColCurrentDefault))
+                    .strong()
+                    .color(pal.muted),
+            );
+        });
+        ui.separator();
+
+        for (i, ext) in IMAGE_EXTS.iter().enumerate() {
+            let fmt_desc = crate::file_assoc::format_type_desc(ext, lang);
+            let (is_def, app_name) = st
+                .assoc_states
+                .get(i)
+                .map(|s| (s.is_default, s.default_app.clone()))
+                .unwrap_or((false, String::new()));
+            let status_text = if app_name.is_empty() {
+                lang.tr(K::AssocNoDefault).to_string()
+            } else {
+                app_name.clone()
+            };
+
+            let mut toggled = false;
+            ui.horizontal(|ui| {
+                let resp = ui.allocate_ui_with_layout(
+                    vec2(ext_w, 24.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_width(ext_w);
+                        ui.set_max_width(ext_w);
+                        ui.checkbox(&mut st.assoc_checked[i], format!(".{ext}"))
+                    },
+                );
+                if resp.inner.changed() {
+                    toggled = true;
+                }
+                text_cell(ui, fmt_w, RichText::new(fmt_desc).color(pal.text));
+                let status_resp = text_cell(
+                    ui,
+                    status_w,
+                    RichText::new(status_text)
+                        .strong()
+                        .color(if is_def { pal.accent } else { pal.muted }),
+                );
+                if !app_name.is_empty() {
+                    let _ = status_resp.on_hover_text(&app_name);
+                }
+            });
+            if toggled {
+                st.assoc_dirty = true;
+            }
+        }
+
+        if let Some(msg) = &st.assoc_notice {
+            ui.add_space(6.0);
+            ui.add(Label::new(RichText::new(msg).color(pal.accent)).wrap());
+        }
+        ui.add_space(4.0);
+        ui.add(
+            Label::new(
+                RichText::new(lang.tr(K::AssocUserChoiceHint))
+                    .small()
+                    .color(pal.muted),
+            )
+            .wrap(),
+        );
+    });
+}
+
+/// 应用文件关联草稿到系统注册表；对受 UserChoice 保护未立即生效的类型给出提示并打开系统设置
+fn apply_file_assoc(st: &mut SettingsUi) {
+    if !st.assoc_dirty {
+        return;
+    }
+    let notice_lang = Lang::from_config(&st.draft.language);
+    let selected: Vec<String> = crate::gallery::IMAGE_EXTS
+        .iter()
+        .zip(st.assoc_checked.iter())
+        .filter_map(|(ext, &checked)| checked.then(|| (*ext).to_string()))
+        .collect();
+    crate::file_assoc::apply_associations(&selected, notice_lang);
+    st.assoc_states = crate::file_assoc::query_associations();
+
+    let mut pending: Vec<String> = Vec::new();
+    for (i, ext) in crate::gallery::IMAGE_EXTS.iter().enumerate() {
+        let checked = st.assoc_checked.get(i).copied().unwrap_or(false);
+        let is_def = st
+            .assoc_states
+            .get(i)
+            .map(|s| s.is_default)
+            .unwrap_or(false);
+        if checked != is_def {
+            pending.push(format!(".{ext}"));
+        }
+    }
+    if pending.is_empty() {
+        st.assoc_notice = Some(notice_lang.tr(K::AssocAppliedOk).to_string());
+    } else {
+        let list = pending.join(", ");
+        st.assoc_notice = Some(
+            notice_lang.tr_args(K::AssocNeedSystemConfirm, &[("list", &list)]),
+        );
+        if !st.assoc_auto_opened {
+            st.assoc_auto_opened = true;
+            crate::file_assoc::open_system_default_apps();
+        }
+    }
+    st.assoc_dirty = false;
 }
 
 // ───────────────────────────── 外观 ─────────────────────────────
