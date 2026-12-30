@@ -69,35 +69,45 @@ const char *seepic_raw_strerror(int code) {
 
 // ── processing ───────────────────────────────────────────────────────────
 
-// Configure params for a full-quality display decode (sRGB, 8-bit, AHD,
-// camera white balance, camera orientation applied by dcraw_process).
-int seepic_raw_configure_full(void *h) {
-  libraw_data_t *lr = as_raw(h);
-  if (!lr)
+// Configure processing params for RAW display / export:
+//   half_size:    1 = 2x2 binned half-resolution decode (no demosaic), 0 = full
+//   high_quality: 1 = slower high-quality demosaic (Bayer DHT / X-Trans 3-pass)
+//   auto_wb:      1 = automatic white balance
+//   camera_wb:    1 = use camera white balance when available
+//   brightness:   output brightness multiplier (1.0 = neutral)
+int seepic_raw_configure(void *h, int half_size, int high_quality, int auto_wb,
+                         int camera_wb, float brightness) {
+  try {
+    libraw_data_t *lr = as_raw(h);
+    if (!lr)
+      return -1;
+    libraw_output_params_t &p = lr->params;
+    p.use_camera_wb = camera_wb ? 1 : 0;
+    p.use_auto_wb = auto_wb ? 1 : 0;
+    p.output_color = 1; // sRGB
+    p.output_bps = 8;
+    // 默认快速档：Bayer 用 AHD（3），X-Trans 用单遍插值（2）；
+    // 高质量档：Bayer 用 DHT（11），X-Trans 用三遍插值（3）。
+    if (lr->idata.filters == 9)
+      p.user_qual = high_quality ? 3 : 2;
+    else
+      p.user_qual = high_quality ? 11 : 3;
+    p.user_flip = -1;   // use camera orientation
+    p.half_size = half_size ? 1 : 0;
+    p.no_auto_bright = 0;
+    if (!(brightness >= 0.25f && brightness <= 8.0f))
+      brightness = 1.0f;
+    p.bright = brightness;
+    p.highlight = 0;
+    return 0;
+  } catch (...) {
     return -1;
-  libraw_output_params_t &p = lr->params;
-  p.use_camera_wb = 1;
-  p.use_auto_wb = 0;
-  p.output_color = 1; // sRGB
-  p.output_bps = 8;
-  // X-Trans（Fujifilm）用单遍插值：全质量三遍在 16MP 上约 9s，单遍约 4.5s 且肉眼几乎无差异；
-  // 其它 Bayer / Foveon 机型用 AHD（3）。
-  p.user_qual = (lr->idata.filters == 9) ? 2 : 3;
-  p.user_flip = -1;   // use camera orientation
-  p.half_size = 0;
-  p.no_auto_bright = 0;
-  p.bright = 1.0f;
-  p.highlight = 0;
-  return 0;
+  }
 }
 
 // Fast half-size decode, used when a RAW has no usable embedded preview.
 int seepic_raw_configure_fast(void *h) {
-  int rc = seepic_raw_configure_full(h);
-  if (rc != 0)
-    return rc;
-  as_raw(h)->params.half_size = 1;
-  return 0;
+  return seepic_raw_configure(h, 1, 0, 0, 1, 1.0f);
 }
 
 int seepic_raw_unpack(void *h) {

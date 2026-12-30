@@ -6,13 +6,17 @@
 //! Epson（ERF）、Mamiya/Leaf（MEF/MOS）、Kodak（DCR/KDC/K25）及 Adobe DNG 等。
 //!
 //! 解码策略：
-//! - 单图主视图：LibRaw `unpack` + `dcraw_process` 全分辨率去马赛克（Bayer AHD、X-Trans 单遍插值）、
-//!   相机白平衡、sRGB 8-bit、应用相机方向；超过 `MAX_DISPLAY_SIDE` 时按配置滤波器缩小。
-//!   快速连续翻图时可通过 `CancelToken` 中断解码；若 RAW 解码失败，回退到内嵌大图预览。
+//! - 单图主视图（可在首选项 RAW 页切换，参考 FastStone）：
+//!   * 内嵌预览（默认，最快）：直接解码相机写入的 JPEG/位图预览（通常 10–30ms）；
+//!     预览过小（如仅 640px 缩略图）或无预览时自动回退半尺寸 / 完整 RAW 解码。
+//!   * 半尺寸（较快）：LibRaw `half_size = 1`，每 2×2 感光单元合并像素、不做去马赛克。
+//!   * 实际大小：完整 RAW 去马赛克（Bayer AHD / 高质量 DHT，X-Trans 单遍 / 三遍）。
+//!   半尺寸与实际大小可配置相机白平衡 / 自动白平衡、高质量颜色与亮度；超过 `MAX_DISPLAY_SIDE`
+//!   时按配置滤波器缩小。快速连续翻图时可通过 `CancelToken` 中断解码；完整解码失败时回退内嵌预览。
 //! - 缩略图：优先抽取内嵌 JPEG/位图预览（不解码传感器数据，速度快），用 zune-jpeg reduced-IDCT
 //!   按目标尺寸档位解码；没有可用预览时回退到 LibRaw 半尺寸快速解码。
 
-use crate::config::ScaleFilter;
+use crate::config::{RawDecodeMode, ScaleFilter};
 use image::imageops::FilterType;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::Path;
@@ -38,6 +42,41 @@ impl CancelToken {
 }
 
 const RAW_CANCELLED_MSG: &str = "已取消解码";
+
+/// RAW 单图解码选项（由配置生成，随 `ImageLoadParams` 传给后台解码线程）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RawDecodeParams {
+    pub mode: RawDecodeMode,
+    pub high_quality: bool,
+    pub auto_wb: bool,
+    pub camera_wb: bool,
+    pub brightness: f32,
+}
+
+impl Default for RawDecodeParams {
+    fn default() -> Self {
+        Self {
+            mode: RawDecodeMode::Embedded,
+            high_quality: false,
+            auto_wb: false,
+            camera_wb: true,
+            brightness: 1.0,
+        }
+    }
+}
+
+impl RawDecodeParams {
+    /// 导出/另存为：始终用完整尺寸、相机白平衡、默认亮度（不受浏览档位影响）
+    pub fn export() -> Self {
+        Self {
+            mode: RawDecodeMode::FullSize,
+            ..Self::default()
+        }
+    }
+}
+
+/// “隐含的预览图”档位下，内嵌预览最长边小于该值且半尺寸明显更大时，回退到半尺寸解码
+const EMBEDDED_MIN_SIDE: u32 = 1024;
 
 /// 在 LibRaw 解码期间：1) 设置进度回调标志；2) 起一个小看门线程，在令牌取消时调用 setCancelFlag()
 /// 以中断 `checkCancel()` 循环（如传感器解包循环）。Drop 时先清理回调再回收线程。
@@ -111,7 +150,14 @@ extern "C" {
     fn seepic_raw_open_path(h: *mut c_void, path: *const c_char) -> c_int;
     fn seepic_raw_strerror(code: c_int) -> *const c_char;
 
-    fn seepic_raw_configure_full(h: *mut c_void) -> c_int;
+    fn seepic_raw_configure(
+        h: *mut c_void,
+        half_size: c_int,
+        high_quality: c_int,
+        auto_wb: c_int,
+        camera_wb: c_int,
+        brightness: f32,
+    ) -> c_int;
     fn seepic_raw_configure_fast(h: *mut c_void) -> c_int;
     fn seepic_raw_unpack(h: *mut c_void) -> c_int;
     fn seepic_raw_process(h: *mut c_void) -> c_int;
@@ -282,12 +328,16 @@ impl RawFile {
         Ok(this)
     }
 
-    /// 方向修正后的原始尺寸
+    /// 方向修正后的原始尺寸（按相机方向翻转 90° 时交换宽高）
     fn dims(&self) -> (u32, u32) {
         unsafe {
             let w = seepic_raw_iwidth(self.ptr).max(0) as u32;
             let h = seepic_raw_iheight(self.ptr).max(0) as u32;
-            (w, h)
+            if seepic_raw_flip(self.ptr) & 4 != 0 {
+                (h, w)
+            } else {
+                (w, h)
+            }
         }
     }
 
@@ -385,20 +435,34 @@ fn resize_rgba_to_fit(
     (dims.0, dims.1, rgba.into_raw())
 }
 
-/// 通过 LibRaw 解出完整 RAW 图像（未超过纹理上限时保留原始尺寸）
+/// 通过 LibRaw 解码（半尺寸或完整尺寸，按 `params` 配置）
 fn decode_main(
     path: &Path,
     filter: ScaleFilter,
     cancel: Option<&CancelToken>,
+    params: RawDecodeParams,
 ) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
     let rf = RawFile::open(path)?;
+    // 在配置 half_size 之前读取方向修正后的完整尺寸，供半尺寸模式保留原图尺寸信息
+    let (full_w, full_h) = rf.dims();
     // 先声明 rf 再声明 _guard，保证 Drop 时 _guard 先于 rf 释放
     let _guard = cancel.map(|t| CancelGuard::install(&rf, t));
     if cancel.is_some_and(|t| t.is_cancelled()) {
         return Err(RAW_CANCELLED_MSG.to_string());
     }
+    let half_size = matches!(params.mode, RawDecodeMode::HalfSize);
     unsafe {
-        seepic_raw_configure_full(rf.ptr);
+        let rc = seepic_raw_configure(
+            rf.ptr,
+            if half_size { 1 } else { 0 },
+            if params.high_quality { 1 } else { 0 },
+            if params.auto_wb { 1 } else { 0 },
+            if params.camera_wb { 1 } else { 0 },
+            params.brightness,
+        );
+        if rc != 0 {
+            return Err(format!("RAW 解码配置失败: {}", err_msg(rc)));
+        }
         let rc = seepic_raw_unpack(rf.ptr);
         if rc != 0 {
             return Err(if cancel.is_some_and(|t| t.is_cancelled()) {
@@ -432,7 +496,11 @@ fn decode_main(
         let rgba = rgb_bytes_to_rgba(&raw, w as u32, h as u32, colors, bits)
             .ok_or_else(|| "RAW 像素格式不受支持".to_string())?;
         let (w, h) = (w as u32, h as u32);
-        let (ow, oh) = (w, h);
+        let (ow, oh) = if full_w > 0 && full_h > 0 {
+            (full_w, full_h)
+        } else {
+            (w, h)
+        };
         let (tw, th, out) = resize_rgba_to_fit(
             w,
             h,
@@ -447,13 +515,15 @@ fn decode_main(
     }
 }
 
-/// 尝试抽取第 `idx` 个内嵌预览并解码为不超过 `max_side` 的 RGBA。
-/// 返回 (预览宽, 预览高, RGBA 像素)。`raw_w/raw_h` 为预览未缩放前的像素尺寸，用于判断预览是否足够大。
+/// 抽取出第 `idx` 个内嵌预览并解码为不超过 `max_side` 的 RGBA。
+/// `jpeg_cap` 用于 reduced-IDCT 档位选择；`filter` 用于超过上限时的缩小滤波。
+/// 返回 (预览宽, 预览高, RGBA 像素)。
 fn decode_preview_item(
     rf: &RawFile,
     idx: i32,
-    target_size: u32,
     max_side: u32,
+    jpeg_cap: u32,
+    filter: FilterType,
 ) -> Option<(u32, u32, Vec<u8>)> {
     unsafe {
         let rc = seepic_raw_unpack_thumb_ex(rf.ptr, idx);
@@ -477,14 +547,13 @@ fn decode_preview_item(
         if kind == LIBRAW_IMAGE_JPEG {
             let bytes = img.data();
             drop(img);
-            // 先按约 2× 目标尺寸做 reduced-IDCT，避免解码整张超高像素内嵌大图
-            let cap = target_size.saturating_mul(2).max(512);
-            let (w, h, _, _, mut rgba) = crate::decode::decode_jpeg_rgba(&bytes, cap).ok()?;
+            let (w, h, _, _, mut rgba) =
+                crate::decode::decode_jpeg_rgba(&bytes, jpeg_cap.max(512)).ok()?;
             // 优先使用预览内嵌 EXIF 的方向（含 LibRaw 自动补写的 EXIF）；
             // 若没有 EXIF，再用 LibRaw 给出的该预览方向。
             let orientation = jpeg_exif_orientation(&bytes).unwrap_or(flip_fallback);
             let (w, h) = crate::decode::apply_orientation_rgba(w, h, &mut rgba, orientation);
-            let (tw, th, out) = resize_rgba_to_fit(w, h, rgba, max_side, FilterType::CatmullRom);
+            let (tw, th, out) = resize_rgba_to_fit(w, h, rgba, max_side, filter);
             Some((tw, th, out))
         } else if kind == LIBRAW_IMAGE_BITMAP {
             let w = img.w().max(0) as u32;
@@ -496,7 +565,7 @@ fn decode_preview_item(
             let mut rgba = rgb_bytes_to_rgba(&raw, w, h, colors, bits)?;
             let (w, h) =
                 crate::decode::apply_orientation_rgba(w, h, &mut rgba, flip_fallback);
-            let (tw, th, out) = resize_rgba_to_fit(w, h, rgba, max_side, FilterType::CatmullRom);
+            let (tw, th, out) = resize_rgba_to_fit(w, h, rgba, max_side, filter);
             Some((tw, th, out))
         } else {
             None
@@ -520,45 +589,113 @@ fn preview_indices(rf: &RawFile) -> Vec<i32> {
     idxs
 }
 
-/// 主解码失败时的兜底：用最大内嵌预览图显示
-fn decode_preview_full(path: &Path) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
-    let rf = RawFile::open(path)?;
-    let mut ow = 0u32;
-    let mut oh = 0u32;
+/// 用最大的内嵌预览作为单图显示：返回 (纹理宽, 纹理高, 原图宽, 原图高, RGBA)
+fn decode_embedded_main(
+    path: &Path,
+    filter: FilterType,
+    cancel: Option<&CancelToken>,
+) -> Option<(u32, u32, u32, u32, Vec<u8>)> {
+    let rf = RawFile::open(path).ok()?;
+    let (ow0, oh0) = rf.dims();
     for idx in preview_indices(&rf).into_iter().take(4) {
-        if let Some((tw, th, out)) =
-            decode_preview_item(&rf, idx, crate::decode::MAX_DISPLAY_SIDE, crate::decode::MAX_DISPLAY_SIDE)
-        {
+        if cancel.is_some_and(|t| t.is_cancelled()) {
+            return None;
+        }
+        if let Some((tw, th, out)) = decode_preview_item(
+            &rf,
+            idx,
+            crate::decode::MAX_DISPLAY_SIDE,
+            crate::decode::MAX_DISPLAY_SIDE,
+            filter,
+        ) {
             if tw == 0 || th == 0 {
                 continue;
             }
-            if ow == 0 || oh == 0 {
-                let d = rf.dims();
-                ow = if d.0 > 0 { d.0 } else { tw };
-                oh = if d.1 > 0 { d.1 } else { th };
-            }
-            return Ok((tw, th, ow, oh, out));
+            let (ow, oh) = if ow0 > 0 && oh0 > 0 {
+                (ow0, oh0)
+            } else {
+                (tw, th)
+            };
+            return Some((tw, th, ow, oh, out));
         }
     }
-    Err("RAW 解码失败且没有可用的内嵌预览".to_string())
+    None
 }
 
-/// 主图解码入口（RGBA8 字节 + 原始尺寸，方向已由 LibRaw 应用）
+/// 主解码失败时的兜底：用最大内嵌预览图显示
+fn decode_preview_full(
+    path: &Path,
+    filter: FilterType,
+) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
+    decode_embedded_main(path, filter, None)
+        .ok_or_else(|| "RAW 解码失败且没有可用的内嵌预览".to_string())
+}
+
+/// 主图解码入口（RGBA8 字节 + 原始尺寸）。
+/// 按 `params.mode` 选择内嵌预览 / 半尺寸 / 完整尺寸解码，方向由 LibRaw 或预览 EXIF 应用。
 pub fn decode_for_display(
     path: &Path,
     filter: ScaleFilter,
     cancel: Option<&CancelToken>,
+    params: RawDecodeParams,
 ) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
     if cancel.is_some_and(|t| t.is_cancelled()) {
         return Err(RAW_CANCELLED_MSG.to_string());
     }
-    match decode_main(path, filter, cancel) {
-        Ok(v) => Ok(v),
-        Err(primary_err) => {
-            if cancel.is_some_and(|t| t.is_cancelled()) {
-                Err(RAW_CANCELLED_MSG.to_string())
-            } else {
-                decode_preview_full(path).or(Err(primary_err))
+    let image_filter = crate::decode::image_filter(filter);
+    let cancelled = || cancel.is_some_and(|t| t.is_cancelled());
+    match params.mode {
+        RawDecodeMode::Embedded => {
+            if let Some((tw, th, ow, oh, out)) = decode_embedded_main(path, image_filter, cancel) {
+                if cancelled() {
+                    return Err(RAW_CANCELLED_MSG.to_string());
+                }
+                let preview_max = tw.max(th);
+                let full_max = ow.max(oh);
+                // 预览本身足够大，或原图本来就不大（半尺寸不会更好）：直接用预览（最快）
+                if preview_max >= EMBEDDED_MIN_SIDE
+                    || full_max / 2 <= preview_max + preview_max / 4
+                {
+                    return Ok((tw, th, ow, oh, out));
+                }
+                // 预览过小（如老旧机型仅 640px 预览）：半尺寸解码获得更清晰的画面，失败则仍显示预览
+                let half = RawDecodeParams {
+                    mode: RawDecodeMode::HalfSize,
+                    ..params
+                };
+                return match decode_main(path, filter, cancel, half) {
+                    Ok(res) => Ok(res),
+                    Err(_) if cancelled() => Err(RAW_CANCELLED_MSG.to_string()),
+                    Err(_) => Ok((tw, th, ow, oh, out)),
+                };
+            }
+            if cancelled() {
+                return Err(RAW_CANCELLED_MSG.to_string());
+            }
+            // 没有内嵌预览：先用半尺寸快速解码，失败再试完整尺寸
+            let half = RawDecodeParams {
+                mode: RawDecodeMode::HalfSize,
+                ..params
+            };
+            decode_main(path, filter, cancel, half).or_else(|primary_err| {
+                if cancelled() {
+                    Err(RAW_CANCELLED_MSG.to_string())
+                } else {
+                    decode_main(path, filter, cancel, params)
+                        .or_else(|_| decode_preview_full(path, image_filter).or(Err(primary_err)))
+                }
+            })
+        }
+        RawDecodeMode::HalfSize | RawDecodeMode::FullSize => {
+            match decode_main(path, filter, cancel, params) {
+                Ok(v) => Ok(v),
+                Err(primary_err) => {
+                    if cancelled() {
+                        Err(RAW_CANCELLED_MSG.to_string())
+                    } else {
+                        decode_preview_full(path, image_filter).or(Err(primary_err))
+                    }
+                }
             }
         }
     }
@@ -571,9 +708,14 @@ pub fn decode_thumbnail_rgba(path: &Path, size: u32) -> Option<(u32, u32, u32, u
     let (ow0, oh0) = rf.dims();
 
     for idx in preview_indices(&rf) {
-        if let Some((tw, th, out)) =
-            decode_preview_item(&rf, idx, size, size)
-        {
+        // 先按约 2× 目标尺寸做 reduced-IDCT，再平滑缩到目标尺寸
+        if let Some((tw, th, out)) = decode_preview_item(
+            &rf,
+            idx,
+            size,
+            size.saturating_mul(2).max(512),
+            FilterType::CatmullRom,
+        ) {
             if tw == 0 || th == 0 {
                 continue;
             }

@@ -1,6 +1,6 @@
 use crate::config::{
-    Config, FolderOrder, GroupBy, NavMode, SessionState, SortDirection, SortField, SortMode,
-    WallViewMode,
+    Config, FolderOrder, GroupBy, NavMode, RawDecodeMode, SessionState, SortDirection, SortField,
+    SortMode, WallViewMode,
 };
 use crate::file_ops::{self, MoveError, MoveItem};
 use crate::gallery::{sibling_dir_with_images, Gallery, WallEntry};
@@ -434,6 +434,17 @@ impl App {
             scale_filter: self.config.scale_filter,
             smooth_upscaling: self.config.smooth_upscaling,
             mipmaps: self.config.mipmaps,
+            raw: self.raw_params(),
+        }
+    }
+
+    fn raw_params(&self) -> crate::raw::RawDecodeParams {
+        crate::raw::RawDecodeParams {
+            mode: self.config.raw_decode_mode,
+            high_quality: self.config.raw_high_quality,
+            auto_wb: self.config.raw_auto_wb,
+            camera_wb: self.config.raw_camera_wb,
+            brightness: self.config.raw_brightness,
         }
     }
 
@@ -525,8 +536,15 @@ impl App {
                 .loaded
                 .as_ref()
                 .is_some_and(|loaded| loaded.path == path);
-            if !already_loaded && !crate::raw::is_raw_path(&path) {
-                // RAW 全分辨率解码较耗时，悬停不预加载，避免鼠标扫过图片墙时反复占用 CPU
+            // RAW 在“内嵌预览/半尺寸”档位下解码快，悬停预加载让双击秒开；
+            // “实际大小”全分辨率去马赛克仍较耗时，不在悬停时预加载。
+            let raw_prefetch_ok = !matches!(
+                self.config.raw_decode_mode,
+                RawDecodeMode::FullSize
+            );
+            if !already_loaded
+                && (!crate::raw::is_raw_path(&path) || raw_prefetch_ok)
+            {
                 self.prefetcher.request(path, cc.clone(), params);
             }
         }
@@ -4773,7 +4791,12 @@ fn save_raw_export(
     if crate::raw::is_raw_path(dest) {
         return Err("不能将图片保存为 RAW 格式，请另存为 PNG/JPEG/WebP".to_string());
     }
-    let (w, h, _, _, rgba) = crate::raw::decode_for_display(src, filter, None)?;
+    let (w, h, _, _, rgba) = crate::raw::decode_for_display(
+        src,
+        filter,
+        None,
+        crate::raw::RawDecodeParams::export(),
+    )?;
     let img = image::RgbaImage::from_raw(w, h, rgba)
         .ok_or_else(|| "RAW 解码结果尺寸不匹配".to_string())?;
     save_dynamic_image(&image::DynamicImage::ImageRgba8(img), dest, jpeg_quality)

@@ -242,6 +242,24 @@ impl Default for ScaleFilter {
     }
 }
 
+/// RAW 单图查看解码方式（对应 FastStone 的“查看 RAW 文件时使用”）
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum RawDecodeMode {
+    /// 内嵌预览（最快）：直接解码相机写入的 JPEG/位图预览
+    Embedded,
+    /// 半尺寸（较快）：半分辨率去马赛克，每像素保留 2×2 感光单元颜色
+    HalfSize,
+    /// 实际大小（较慢）：完整 RAW 去马赛克
+    FullSize,
+}
+
+impl Default for RawDecodeMode {
+    fn default() -> Self {
+        Self::Embedded
+    }
+}
+
 /// 应用配置：快速复制/移动的目标目录 + 偏好设置
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
@@ -321,6 +339,18 @@ pub struct Config {
     pub thumb_disk_cache: bool,
     /// 缩略图后台生成线程数
     pub thumb_threads: usize,
+
+    // ── RAW 解码 ──
+    /// RAW 单图查看解码方式（嵌入预览 / 半尺寸 / 实际大小）
+    pub raw_decode_mode: RawDecodeMode,
+    /// 高质量颜色（更慢）：Bayer DCB / X-Trans 三遍插值（半尺寸与实际大小生效）
+    pub raw_high_quality: bool,
+    /// 自动白平衡（半尺寸与实际大小生效）
+    pub raw_auto_wb: bool,
+    /// 如果可能，使用相机白平衡（半尺寸与实际大小生效）
+    pub raw_camera_wb: bool,
+    /// 亮度（0.25–4.0，默认 1.0；半尺寸与实际大小生效）
+    pub raw_brightness: f32,
 }
 
 impl Default for Config {
@@ -374,6 +404,12 @@ impl Default for Config {
             thumb_cache_size: 240,
             thumb_disk_cache: true,
             thumb_threads: 4,
+
+            raw_decode_mode: RawDecodeMode::Embedded,
+            raw_high_quality: false,
+            raw_auto_wb: false,
+            raw_camera_wb: true,
+            raw_brightness: 1.0,
         }
     }
 }
@@ -458,6 +494,7 @@ impl Config {
         self.jpeg_quality = self.jpeg_quality.clamp(1, 100);
         self.thumb_cache_size = self.thumb_cache_size.clamp(32, 1024);
         self.thumb_threads = self.thumb_threads.clamp(1, 16);
+        self.raw_brightness = clamp_finite(self.raw_brightness, 0.25, 4.0, 1.0);
     }
 
     pub fn save(&self) {

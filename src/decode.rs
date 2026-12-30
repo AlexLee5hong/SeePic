@@ -104,19 +104,27 @@ pub fn decode_for_display(
     orientation: u32,
     filter: ScaleFilter,
 ) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
-    decode_for_display_cancellable(path, orientation, filter, None)
+    decode_for_display_cancellable(
+        path,
+        orientation,
+        filter,
+        None,
+        crate::raw::RawDecodeParams::default(),
+    )
 }
 
-/// 同 [`decode_for_display`]，但 RAW 解码可通过 `cancel` 令牌中断（快速翻图时丢弃过期解码）。
+/// 同 [`decode_for_display`]，但 RAW 解码可通过 `cancel` 令牌中断（快速翻图时丢弃过期解码），
+/// 并按 `raw` 选择内嵌预览 / 半尺寸 / 完整尺寸解码。
 pub fn decode_for_display_cancellable(
     path: &Path,
     orientation: u32,
     filter: ScaleFilter,
     cancel: Option<&crate::raw::CancelToken>,
+    raw: crate::raw::RawDecodeParams,
 ) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
     // 相机 RAW：由 LibRaw 解码并自行处理方向，忽略传入的 EXIF Orientation
     if crate::raw::is_raw_path(path) {
-        return crate::raw::decode_for_display(path, filter, cancel);
+        return crate::raw::decode_for_display(path, filter, cancel, raw);
     }
     if is_jpeg_file(path) {
         if let Ok(bytes) = std::fs::read(path) {

@@ -33,7 +33,7 @@ Current version: **0.4.0**.
 
 `jpg`, `jpeg`, `jpe`, `jfif`, `png`, `apng`, `gif`, `bmp`, `dib`, `webp`, `tif`, `tiff`, `ico`, `hdr`. Extension matching is case-insensitive.
 
-Camera RAW formats (decoded with LibRaw) are also supported: `cr2`, `cr3`, `crw` (Canon), `nef`, `nrw` (Nikon), `arw`, `srf`, `sr2` (Sony), `raf` (Fujifilm), `orf` (Olympus / OM System), `rw2` (Panasonic), `pef` (Pentax), `srw` (Samsung), `rwl` (Leica), `dng` (Adobe / Ricoh / Leica etc.), `3fr`, `fff` (Hasselblad), `iiq` (Phase One), `x3f` (Sigma), `mrw` (Minolta), `erf` (Epson), `mef` (Mamiya), `mos` (Leaf), `dcr`, `kdc`, `k25` (Kodak). Thumbnails use the camera's embedded JPEG preview for fast wall browsing; single-image view runs full demosaicing. RAW files are read-only for in-place rotate/crop/resize/save, and can be exported to PNG/JPEG/WebP via **Save As**.
+Camera RAW formats (decoded with LibRaw) are also supported: `cr2`, `cr3`, `crw` (Canon), `nef`, `nrw` (Nikon), `arw`, `srf`, `sr2` (Sony), `raf` (Fujifilm), `orf` (Olympus / OM System), `rw2` (Panasonic), `pef` (Pentax), `srw` (Samsung), `rwl` (Leica), `dng` (Adobe / Ricoh / Leica etc.), `3fr`, `fff` (Hasselblad), `iiq` (Phase One), `x3f` (Sigma), `mrw` (Minolta), `erf` (Epson), `mef` (Mamiya), `mos` (Leaf), `dcr`, `kdc`, `k25` (Kodak). Thumbnails use the camera's embedded JPEG preview for fast wall browsing. In single-image view, the RAW page of Preferences lets you choose the FastStone-style viewing mode: **Embedded preview** (default, fastest — decodes the camera JPEG preview and falls back to half-size when the preview is tiny or missing), **Half size** (fast binned decode), or **Full size** (full demosaic), with camera/auto white balance, high-quality color (slower) and brightness options. RAW files are read-only for in-place rotate/crop/resize/save, and can be exported to PNG/JPEG/WebP via **Save As**.
 
 ## Build and run
 
@@ -209,7 +209,7 @@ src/loader.rs     Background decoding thread and texture sampling options
 src/decode.rs     Scaled JPEG decode, EXIF orientation, scaling filters, RAW entry dispatch
 src/raw.rs        Camera RAW decoding via LibRaw C ABI: demosaic, embedded-preview thumbnails, probing
 src/thumbs.rs     Thumbnail worker pool, scheduling, disk cache and LRU texture cache
-third_party/libraw/  Bundled LibRaw 0.21.x sources and C ABI bridge (seepic_shim.cpp)
+third_party/libraw/  Bundled LibRaw 0.22.x sources and C ABI bridge (seepic_shim.cpp)
 src/sidebar.rs    Localized directory tree
 src/file_ops.rs   In-app file/folder move, conflict checks and cross-drive fallback
 src/config.rs     JSON config persistence, defaults, clamping and migration

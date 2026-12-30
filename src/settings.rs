@@ -4,7 +4,7 @@
 //! 「取消」/标题栏关闭按钮直接丢弃草稿。
 
 use crate::config::{
-    Config, NavMode, ScaleFilter, SortDirection, SortField, SortMode, ThemeMode,
+    Config, NavMode, RawDecodeMode, ScaleFilter, SortDirection, SortField, SortMode, ThemeMode,
 };
 use crate::i18n::{K, Lang};
 use crate::shortcuts::{self, Action, Binding, Conflict, ACTIONS};
@@ -21,17 +21,19 @@ pub enum PrefTab {
     Scaling,
     Controls,
     Advanced,
+    Raw,
     About,
 }
 
 impl PrefTab {
-    const ALL: [PrefTab; 7] = [
+    const ALL: [PrefTab; 8] = [
         PrefTab::General,
         PrefTab::FileTypes,
         PrefTab::Appearance,
         PrefTab::Scaling,
         PrefTab::Controls,
         PrefTab::Advanced,
+        PrefTab::Raw,
         PrefTab::About,
     ];
 
@@ -43,6 +45,7 @@ impl PrefTab {
             PrefTab::Scaling => K::PrefScaling,
             PrefTab::Controls => K::PrefControls,
             PrefTab::Advanced => K::PrefAdvanced,
+            PrefTab::Raw => K::PrefRaw,
             PrefTab::About => K::PrefAbout,
         }
     }
@@ -222,6 +225,9 @@ pub fn show(
                                             PrefTab::Advanced => {
                                                 advanced_page(ui, lang, pal, &mut st.draft)
                                             }
+                                            PrefTab::Raw => {
+                                                raw_page(ui, lang, pal, &mut st.draft)
+                                            }
                                             PrefTab::About => about_page(ui, lang, pal),
                                         }
                                         ui.add_space(8.0);
@@ -291,6 +297,7 @@ enum NavIcon {
     Scaling,
     Controls,
     Advanced,
+    Raw,
     About,
 }
 
@@ -303,6 +310,7 @@ impl PrefTab {
             PrefTab::Scaling => NavIcon::Scaling,
             PrefTab::Controls => NavIcon::Controls,
             PrefTab::Advanced => NavIcon::Advanced,
+            PrefTab::Raw => NavIcon::Raw,
             PrefTab::About => NavIcon::About,
         }
     }
@@ -436,6 +444,21 @@ fn draw_nav_icon(p: &Painter, c: Pos2, icon: NavIcon, color: Color32) {
                     [
                         pos2(c.x + cos * 5.5, c.y + sin * 5.5),
                         pos2(c.x + cos * 8.0, c.y + sin * 8.0),
+                    ],
+                    s,
+                );
+            }
+        }
+        NavIcon::Raw => {
+            // 光圈（RAW 感光数据）
+            p.circle_stroke(c, 7.5, s);
+            for i in 0..6 {
+                let a = i as f32 * std::f32::consts::TAU / 6.0 + 0.35;
+                let a2 = a + 0.85;
+                p.line_segment(
+                    [
+                        pos2(c.x + a.cos() * 7.0, c.y + a.sin() * 7.0),
+                        pos2(c.x + a2.cos() * 7.0, c.y + a2.sin() * 7.0),
                     ],
                     s,
                 );
@@ -1122,6 +1145,47 @@ fn advanced_page(ui: &mut Ui, lang: Lang, pal: &Palette, draft: &mut Config) {
         if ui.button(lang.tr(K::PrefResetAll)).clicked() {
             *draft = Config::default();
         }
+    });
+}
+
+// ───────────────────────────── RAW ─────────────────────────────
+
+fn raw_page(ui: &mut Ui, lang: Lang, pal: &Palette, draft: &mut Config) {
+    group(ui, pal, lang.tr(K::PrefGroupRaw), |ui| {
+        ui.horizontal(|ui| {
+            ui.label(lang.tr(K::PrefRawDecodeMode));
+            let options = [
+                (
+                    RawDecodeMode::Embedded,
+                    lang.tr(K::PrefRawModeEmbedded),
+                ),
+                (RawDecodeMode::HalfSize, lang.tr(K::PrefRawModeHalf)),
+                (RawDecodeMode::FullSize, lang.tr(K::PrefRawModeFull)),
+            ];
+            if let Some(mode) = combo(
+                ui,
+                "raw_decode_mode",
+                draft.raw_decode_mode,
+                &options,
+                260.0,
+            ) {
+                draft.raw_decode_mode = mode;
+            }
+        });
+        hint(ui, pal, lang.tr(K::PrefRawModeHint));
+
+        ui.add_space(6.0);
+        ui.checkbox(&mut draft.raw_camera_wb, lang.tr(K::PrefRawCameraWb));
+        ui.checkbox(&mut draft.raw_auto_wb, lang.tr(K::PrefRawAutoWb));
+        ui.checkbox(
+            &mut draft.raw_high_quality,
+            lang.tr(K::PrefRawHighQuality),
+        );
+        ui.horizontal(|ui| {
+            ui.label(lang.tr(K::PrefRawBrightness));
+            drag_value(ui, &mut draft.raw_brightness, 0.25..=4.0, 0.05, "");
+        });
+        hint(ui, pal, lang.tr(K::PrefRawHint));
     });
 }
 

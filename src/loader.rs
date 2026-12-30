@@ -32,6 +32,7 @@ pub struct ImageLoadParams {
     pub scale_filter: ScaleFilter,
     pub smooth_upscaling: bool,
     pub mipmaps: bool,
+    pub raw: crate::raw::RawDecodeParams,
 }
 
 impl Default for ImageLoadParams {
@@ -40,6 +41,7 @@ impl Default for ImageLoadParams {
             scale_filter: ScaleFilter::Bicubic,
             smooth_upscaling: true,
             mipmaps: true,
+            raw: crate::raw::RawDecodeParams::default(),
         }
     }
 }
@@ -248,7 +250,12 @@ impl ImageLoader {
                 }
                 // 解码器遇到畸形文件可能 panic：拦截为加载失败，避免后台线程静默退出导致一直转圈
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    decode_image(&req.path, req.params.scale_filter, Some(&req.cancel))
+                    decode_image(
+                        &req.path,
+                        req.params.scale_filter,
+                        req.params.raw,
+                        Some(&req.cancel),
+                    )
                 }))
                 .unwrap_or_else(|_| Err("图片解码器内部异常".to_string()));
                 // 过期/被取消的请求不再回传结果或错误（避免旧错误误判为最新请求失败）
@@ -397,7 +404,7 @@ impl ImagePrefetcher {
                 }
                 let cc = req.cc.clone();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    decode_image(&req.path, req.params.scale_filter, None)
+                    decode_image(&req.path, req.params.scale_filter, req.params.raw, None)
                 }));
                 // 解码期间若缓存被清空（切换目录/文件被修改），直接丢弃过期像素（不创建纹理）
                 if req.generation != worker_generation.load(Ordering::Relaxed) {
@@ -612,6 +619,7 @@ pub fn rgba_bytes_to_color_image(width: u32, height: u32, raw: Vec<u8>) -> (Colo
 fn decode_image(
     path: &Path,
     scale_filter: ScaleFilter,
+    raw: crate::raw::RawDecodeParams,
     cancel: Option<&crate::raw::CancelToken>,
 ) -> Result<DecodedPixels, String> {
     // 1. 先尝试提取 EXIF（失败不影响显示）
@@ -626,7 +634,7 @@ fn decode_image(
 
     // 3. 低内存解码（JPEG 走缩放解码，超大图按显示上限与设置的滤波器缩放，RAW 走 LibRaw）
     let (w, h, ow, oh, pixels) =
-        crate::decode::decode_for_display_cancellable(path, orient, scale_filter, cancel)?;
+        crate::decode::decode_for_display_cancellable(path, orient, scale_filter, cancel, raw)?;
 
     Ok(DecodedPixels {
         path: path.to_path_buf(),
