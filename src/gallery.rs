@@ -31,10 +31,13 @@ impl Drop for GalleryWorker {
     }
 }
 
-/// 支持的图片扩展名（小写，不含点；与 Path::extension() 返回值一致）
+/// 支持的图片扩展名（小写，不含点；与 Path::extension() 返回值一致），含常见相机 RAW 格式。
+/// RAW 扩展名须与 `raw::RAW_EXTS` 保持一致（有测试校验）。
 pub const IMAGE_EXTS: &[&str] = &[
     "jpg", "jpeg", "jpe", "jfif", "png", "apng", "gif", "bmp", "dib", "webp", "tif", "tiff", "ico",
-    "hdr",
+    "hdr", // 以下为相机 RAW 格式
+    "3fr", "arw", "cr2", "cr3", "crw", "dcr", "dng", "erf", "fff", "iiq", "k25", "kdc", "mef", "mos",
+    "mrw", "nef", "nrw", "orf", "pef", "raf", "rw2", "rwl", "sr2", "srf", "srw", "x3f",
 ];
 
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
@@ -68,7 +71,13 @@ pub fn image_type_name(path: &Path) -> &'static str {
         Some("tif" | "tiff") => "TIFF",
         Some("ico") => "ICO",
         Some("hdr") => "HDR",
-        _ => "OTHER",
+        _ => {
+            if let Some(raw_name) = crate::raw::raw_type_name(path) {
+                raw_name
+            } else {
+                "OTHER"
+            }
+        }
     }
 }
 
@@ -278,6 +287,9 @@ fn now_nanos() -> u128 {
 }
 
 fn probe_dimensions(path: &Path) -> Option<(u32, u32)> {
+    if crate::raw::is_raw_path(path) {
+        return crate::raw::probe_dimensions(path);
+    }
     let reader = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()

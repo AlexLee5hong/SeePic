@@ -60,7 +60,9 @@ fn is_jpeg_file(path: &Path) -> bool {
 
 /// 用 zune-jpeg 解码 JPEG 为 RGBA（alpha=255）；按 cap 选择 reduced-IDCT 档位
 /// 返回 (输出宽, 输出高, 原始宽, 原始高, RGBA 像素)
-fn decode_jpeg_rgba(bytes: &[u8], cap: u32) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
+/// 用 zune-jpeg 解码 JPEG 字节为 RGBA（alpha=255）；按 cap 选择 reduced-IDCT 档位（RAW 内嵌预览复用）。
+/// 返回 (输出宽, 输出高, 原始宽, 原始高, RGBA 像素)
+pub(crate) fn decode_jpeg_rgba(bytes: &[u8], cap: u32) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
     let opts = DecoderOptions::default()
         .set_strict_mode(false)
         .set_max_width(usize::MAX)
@@ -96,11 +98,26 @@ pub fn image_filter(filter: ScaleFilter) -> FilterType {
 
 /// 主图解码：返回 (纹理宽, 纹理高, 原始宽, 原始高, RGBA 字节)。EXIF 方向在此统一应用。
 /// `filter` 用于超大图按显示上限缩小时的滤波。
+#[cfg(test)]
 pub fn decode_for_display(
     path: &Path,
     orientation: u32,
     filter: ScaleFilter,
 ) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
+    decode_for_display_cancellable(path, orientation, filter, None)
+}
+
+/// 同 [`decode_for_display`]，但 RAW 解码可通过 `cancel` 令牌中断（快速翻图时丢弃过期解码）。
+pub fn decode_for_display_cancellable(
+    path: &Path,
+    orientation: u32,
+    filter: ScaleFilter,
+    cancel: Option<&crate::raw::CancelToken>,
+) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
+    // 相机 RAW：由 LibRaw 解码并自行处理方向，忽略传入的 EXIF Orientation
+    if crate::raw::is_raw_path(path) {
+        return crate::raw::decode_for_display(path, filter, cancel);
+    }
     if is_jpeg_file(path) {
         if let Ok(bytes) = std::fs::read(path) {
             if let Ok((w, h, ow, oh, px)) = decode_jpeg_rgba(&bytes, MAX_DISPLAY_SIDE) {
@@ -155,6 +172,10 @@ pub fn decode_for_display(
 /// 缩略图解码：返回 (缩略图宽, 缩略图高, 原图宽, 原图高, RGBA 像素)，最长边不超过 `size`。
 /// `size` 由显示尺寸与 DPI 决定（见 `thumbs::thumb_pixel_size`）。
 pub fn decode_thumbnail_rgba(path: &Path, size: u32) -> Option<(u32, u32, u32, u32, Vec<u8>)> {
+    // 相机 RAW：优先内嵌预览，无需解码传感器数据
+    if crate::raw::is_raw_path(path) {
+        return crate::raw::decode_thumbnail_rgba(path, size);
+    }
     let size = size.clamp(32, 2048);
     let orientation = std::fs::File::open(path)
         .ok()
@@ -211,7 +232,8 @@ pub fn decode_thumbnail_rgba(path: &Path, size: u32) -> Option<(u32, u32, u32, u
 
 // ── 方向变换（直接操作 RGBA 原始字节，避免 DynamicImage 额外拷贝） ──
 
-fn apply_orientation_rgba(w: u32, h: u32, data: &mut Vec<u8>, orientation: u32) -> (u32, u32) {
+/// 方向变换（直接操作 RGBA 原始字节，避免 DynamicImage 额外拷贝）
+pub(crate) fn apply_orientation_rgba(w: u32, h: u32, data: &mut Vec<u8>, orientation: u32) -> (u32, u32) {
     let (mut w, mut h) = (w as usize, h as usize);
     match orientation {
         2 => flip_h(w, h, data),

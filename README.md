@@ -31,13 +31,15 @@ Current version: **0.4.0**.
 
 ## Supported formats
 
-`jpg`, `jpeg`, `jpe`, `jfif`, `png`, `apng`, `gif`, `bmp`, `dib`, `webp`, `tif`, `tiff`, `ico`, `hdr`, `avif`, `qoi`, `tga`, `pnm`, `pbm`, `pgm`, `ppm`, `exr`, `ff`. Extension matching is case-insensitive.
+`jpg`, `jpeg`, `jpe`, `jfif`, `png`, `apng`, `gif`, `bmp`, `dib`, `webp`, `tif`, `tiff`, `ico`, `hdr`. Extension matching is case-insensitive.
+
+Camera RAW formats (decoded with LibRaw) are also supported: `cr2`, `cr3`, `crw` (Canon), `nef`, `nrw` (Nikon), `arw`, `srf`, `sr2` (Sony), `raf` (Fujifilm), `orf` (Olympus / OM System), `rw2` (Panasonic), `pef` (Pentax), `srw` (Samsung), `rwl` (Leica), `dng` (Adobe / Ricoh / Leica etc.), `3fr`, `fff` (Hasselblad), `iiq` (Phase One), `x3f` (Sigma), `mrw` (Minolta), `erf` (Epson), `mef` (Mamiya), `mos` (Leaf), `dcr`, `kdc`, `k25` (Kodak). Thumbnails use the camera's embedded JPEG preview for fast wall browsing; single-image view runs full demosaicing. RAW files are read-only for in-place rotate/crop/resize/save, and can be exported to PNG/JPEG/WebP via **Save As**.
 
 ## Build and run
 
 Requires a Rust toolchain with Cargo (edition 2021).
 
-On Windows the executable icon is embedded during the build by `build.rs`: `windres` (MSYS2/MinGW, for `windows-gnu`) or `rc.exe` (Windows SDK, for `windows-msvc`) must be available on `PATH`, or pointed to by `WINDRES` / `RC`. Other platforms skip the resource step; the window icon is still set at runtime.
+On Windows the executable icon is embedded during the build by `build.rs`: `windres` (MSYS2/MinGW, for `windows-gnu`) or `rc.exe` (Windows SDK, for `windows-msvc`) must be available on `PATH`, or pointed to by `WINDRES` / `RC`. `build.rs` also compiles the bundled LibRaw C++ library (in `third_party/libraw`) via `cc`, so a C++ compiler (`g++` on `windows-gnu`, `cl.exe` on `windows-msvc`) is required. LibRaw is dual-licensed under LGPL-2.1 or CDDL-1.0 (see `third_party/libraw/LICENSE.LGPL` and `LICENSE.CDDL`).
 
 ```bash
 cargo build --release
@@ -196,7 +198,7 @@ Older config files written by previous versions are read as-is: missing fields g
 
 ```text
 src/main.rs       Entry point, CLI argument, embedded font, runtime window icon
-build.rs          Windows .ico resource embedding (windres / rc.exe)
+build.rs          LibRaw (cc) build, Windows .ico resource embedding (windres / rc.exe)
 src/app.rs        Main UI, input handling, editing, panels, Preferences integration
 src/settings.rs   qimgv-style Preferences window (tabs, draft editing, shortcut capture)
 src/i18n.rs       Interface translations (zh-CN / en-US / de-DE / ru-RU) and system language detection
@@ -204,8 +206,10 @@ src/shortcuts.rs  Rebindable shortcuts: parsing, display, matching, conflict che
 src/theme.rs      Dark/light palettes, accent color and interface scale
 src/gallery.rs    Directory scan, sorting, sibling-folder navigation, shuffle order
 src/loader.rs     Background decoding thread and texture sampling options
-src/decode.rs     Scaled JPEG decode, EXIF orientation, scaling filters
+src/decode.rs     Scaled JPEG decode, EXIF orientation, scaling filters, RAW entry dispatch
+src/raw.rs        Camera RAW decoding via LibRaw C ABI: demosaic, embedded-preview thumbnails, probing
 src/thumbs.rs     Thumbnail worker pool, scheduling, disk cache and LRU texture cache
+third_party/libraw/  Bundled LibRaw 0.21.x sources and C ABI bridge (seepic_shim.cpp)
 src/sidebar.rs    Localized directory tree
 src/file_ops.rs   In-app file/folder move, conflict checks and cross-drive fallback
 src/config.rs     JSON config persistence, defaults, clamping and migration

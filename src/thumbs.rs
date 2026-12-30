@@ -5,6 +5,7 @@
 //! - 内存 LRU 纹理缓存控制显存/内存上限
 
 use crate::decode;
+use crate::loader::TextureRetireQueue;
 use egui::TextureHandle;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -443,6 +444,9 @@ pub struct ThumbCache {
     poll_deferred: bool,
     /// 缓存上限（可在设置中调整）
     max_cache: usize,
+    /// 从缓存淘汰/失效/清空的缩略图纹理：延迟到确认多帧成功提交后再 drop，
+    /// 避免同帧“刚在图片墙/拖拽预览里画了它，又在 queue.submit 前销毁它”（wgpu 致命校验）。
+    retired: TextureRetireQueue,
 }
 
 impl ThumbCache {
@@ -471,7 +475,13 @@ impl ThumbCache {
             wanted: HashSet::new(),
             poll_deferred: false,
             max_cache,
+            retired: TextureRetireQueue::new(),
         }
+    }
+
+    /// 在帧首统一释放退役缩略图句柄（只在尚未绘制本帧内容时 drop TextureHandle）
+    pub fn flush_retired(&mut self, frame_seq: u64) {
+        self.retired.begin_frame(frame_seq);
     }
 
     /// 调整内存缓存上限（立即按 LRU 淘汰超出部分）
@@ -594,7 +604,9 @@ impl ThumbCache {
             let Some(old) = self.order.remove(idx) else {
                 break;
             };
-            self.cache.remove(&old);
+            if let Some(tex) = self.cache.remove(&old) {
+                self.retired.push(tex);
+            }
         }
     }
 
@@ -635,7 +647,17 @@ impl ThumbCache {
     /// 使某张图片的所有尺寸缩略图失效（图片被编辑/替换后调用）。
     /// 已在后台处理中的旧任务结果会因文件时间戳不匹配而在 poll 中被丢弃。
     pub fn invalidate(&mut self, path: &Path) {
-        self.cache.retain(|k, _| k.path != path);
+        let keys: Vec<ThumbKey> = self
+            .cache
+            .keys()
+            .filter(|k| k.path == path)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(tex) = self.cache.remove(&key) {
+                self.retired.push(tex);
+            }
+        }
         self.order.retain(|k| k.path != path);
         self.failed.retain(|k| k.path != path);
         if let Ok(mut st) = self.shared.state.lock() {
@@ -661,7 +683,9 @@ impl ThumbCache {
 
     /// 清空已缓存的纹理（纹理采样选项变化时调用，后台任务继续使用新选项入缓存）
     pub fn clear(&mut self) {
-        self.cache.clear();
+        for (_, tex) in self.cache.drain() {
+            self.retired.push(tex);
+        }
         self.order.clear();
     }
 }

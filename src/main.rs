@@ -10,6 +10,7 @@ mod file_ops;
 mod gallery;
 mod i18n;
 mod loader;
+mod raw;
 mod settings;
 mod shortcuts;
 mod sidebar;
@@ -69,6 +70,9 @@ fn main() {
     {
         let ctx_slot = egui_ctx_slot.clone();
         wgpu_options.on_surface_error = std::sync::Arc::new(move |err| {
+            // get_current_texture 失败后 paint_and_update_textures 会直接返回、跳过本帧 queue.submit。
+            // 通知延迟释放队列：不能假设上一帧的 write_texture 已提交。
+            crate::loader::SURFACE_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if err != eframe::wgpu::SurfaceError::OutOfMemory {
                 eprintln!("wgpu surface error, recreating surface: {err}");
                 // 立即重建交换链，并唤醒事件循环立刻补画，避免停留在未绘制的黑缓冲上。

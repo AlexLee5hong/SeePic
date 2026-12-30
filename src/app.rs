@@ -146,6 +146,8 @@ pub struct App {
     loaded: Option<Loaded>,
     /// 换图/清空时替换下来的主图纹理延迟释放队列（避免 GPU 未提交写入引用已销毁纹理）
     retired_textures: TextureRetireQueue,
+    /// 帧序号：驱动退役纹理队列按“帧首 + 成功提交次数”安全释放句柄
+    frame_seq: u64,
     loading: bool,
     load_error: bool,
 
@@ -312,6 +314,7 @@ impl App {
             show_sidebar: true,
             loaded: None,
             retired_textures: TextureRetireQueue::new(),
+            frame_seq: 0,
             loading: false,
             load_error: false,
             fit_mode: FitMode::Window,
@@ -453,7 +456,7 @@ impl App {
         // 悬停时已经预加载好全屏纹理：直接切换，避免解码等待和先显示低清图的拉伸感
         if let Some(loaded) = self.prefetcher.take(&path, params) {
             self.replace_loaded(Some(loaded));
-            self.loading_placeholder = None;
+            self.set_loading_placeholder(None);
             self.loading = false;
             self.load_error = false;
             self.reset_view_state();
@@ -461,7 +464,8 @@ impl App {
             return;
         }
         // 准备目标图片已缓存的缩略图作为解码期占位（解码完成后直接替换为高清纹理）
-        self.loading_placeholder = self.thumbs.peek_any(&path);
+        let placeholder = self.thumbs.peek_any(&path);
+        self.set_loading_placeholder(placeholder);
         self.loading = true;
         self.load_error = false;
         self.loader.request(path, cc.clone(), params);
@@ -471,7 +475,14 @@ impl App {
     /// 替换当前主图纹理；旧纹理放入延迟释放队列，避免在 GPU 尚未完成提交时销毁
     fn replace_loaded(&mut self, next: Option<Loaded>) {
         if let Some(old) = std::mem::replace(&mut self.loaded, next) {
-            self.retired_textures.push(old.texture, old.width, old.height);
+            self.retired_textures.push(old.texture);
+        }
+    }
+
+    /// 替换解码期占位缩略图：旧句柄同样走延迟释放，绝不在绘制之后当场 drop
+    fn set_loading_placeholder(&mut self, next: Option<TextureHandle>) {
+        if let Some(old) = std::mem::replace(&mut self.loading_placeholder, next) {
+            self.retired_textures.push(old);
         }
     }
 
@@ -494,7 +505,7 @@ impl App {
         let params = self.load_params();
         if let Some(loaded) = self.prefetcher.take(&path, params) {
             self.replace_loaded(Some(loaded));
-            self.loading_placeholder = None;
+            self.set_loading_placeholder(None);
             self.loading = false;
             self.load_error = false;
             cc.request_repaint();
@@ -514,7 +525,8 @@ impl App {
                 .loaded
                 .as_ref()
                 .is_some_and(|loaded| loaded.path == path);
-            if !already_loaded {
+            if !already_loaded && !crate::raw::is_raw_path(&path) {
+                // RAW 全分辨率解码较耗时，悬停不预加载，避免鼠标扫过图片墙时反复占用 CPU
                 self.prefetcher.request(path, cc.clone(), params);
             }
         }
@@ -525,10 +537,13 @@ impl App {
         match self.loader.poll(cc) {
             Some(loaded) => {
                 if self.view != View::Gallery || self.gallery.current() != Some(&loaded.path) {
+                    // poll 内已经为本帧创建了 GPU 纹理（delta.set 已记录），此处若直接 drop
+                    // 会造成同一帧 set + free 导致 Queue::submit 致命校验失败，必须延迟释放。
+                    self.retired_textures.push(loaded.texture);
                     return;
                 }
                 self.replace_loaded(Some(loaded));
-                self.loading_placeholder = None;
+                self.set_loading_placeholder(None);
                 self.loading = false;
                 self.load_error = false;
                 cc.request_repaint();
@@ -689,7 +704,7 @@ impl App {
         self.slideshow_timer = 0.0;
         self.view = View::Wall;
         self.replace_loaded(None);
-        self.loading_placeholder = None;
+        self.set_loading_placeholder(None);
         self.loading = false;
         self.load_error = false;
         self.edit_mode = EditMode::None;
@@ -797,7 +812,7 @@ impl App {
         self.wall_band = None;
         self.sync_wall_selection_to_current();
         self.replace_loaded(None);
-        self.loading_placeholder = None;
+        self.set_loading_placeholder(None);
         self.loading = false;
         self.load_error = false;
         self.edit_mode = EditMode::None;
@@ -935,17 +950,21 @@ impl App {
             if self.view != View::Gallery {
                 // 图片墙视图下忽略编辑操作
             } else if let Some(path) = self.loaded.as_ref().map(|l| l.path.clone()) {
-                let quality = self.config.jpeg_quality;
-                match rotate_image_file(&path, deg, quality) {
-                    Ok(()) => {
-                        self.thumbs.invalidate(&path);
-                        self.prefetcher.invalidate(&path);
-                        self.gallery.rescan();
-                        let deg_text = deg.to_string();
-                        self.set_status_args(K::StatusRotated, &[("deg", &deg_text)]);
-                        self.load_current(cc);
+                if crate::raw::is_raw_path(&path) {
+                    self.set_status(K::StatusRawNoInplace);
+                } else {
+                    let quality = self.config.jpeg_quality;
+                    match rotate_image_file(&path, deg, quality) {
+                        Ok(()) => {
+                            self.thumbs.invalidate(&path);
+                            self.prefetcher.invalidate(&path);
+                            self.gallery.rescan();
+                            let deg_text = deg.to_string();
+                            self.set_status_args(K::StatusRotated, &[("deg", &deg_text)]);
+                            self.load_current(cc);
+                        }
+                        Err(e) => self.set_status_err(K::StatusRotateFailed, &e),
                     }
-                    Err(e) => self.set_status_err(K::StatusRotateFailed, &e),
                 }
             }
         }
@@ -988,19 +1007,23 @@ impl App {
         if let Some((w, h)) = self.pending_resize.take() {
             if self.view == View::Gallery {
                 if let Some(path) = self.loaded.as_ref().map(|l| l.path.clone()) {
-                    let filter = self.config.scale_filter;
-                    let quality = self.config.jpeg_quality;
-                    match resize_image_file(&path, w, h, filter, quality) {
-                        Ok(()) => {
-                            self.thumbs.invalidate(&path);
-                            self.prefetcher.invalidate(&path);
-                            self.gallery.rescan();
-                            let ws = w.to_string();
-                            let hs = h.to_string();
-                            self.set_status_args(K::StatusResized, &[("w", &ws), ("h", &hs)]);
-                            self.load_current(cc);
+                    if crate::raw::is_raw_path(&path) {
+                        self.set_status(K::StatusRawNoInplace);
+                    } else {
+                        let filter = self.config.scale_filter;
+                        let quality = self.config.jpeg_quality;
+                        match resize_image_file(&path, w, h, filter, quality) {
+                            Ok(()) => {
+                                self.thumbs.invalidate(&path);
+                                self.prefetcher.invalidate(&path);
+                                self.gallery.rescan();
+                                let ws = w.to_string();
+                                let hs = h.to_string();
+                                self.set_status_args(K::StatusResized, &[("w", &ws), ("h", &hs)]);
+                                self.load_current(cc);
+                            }
+                            Err(e) => self.set_status_err(K::StatusResizeFailed, &e),
                         }
-                        Err(e) => self.set_status_err(K::StatusResizeFailed, &e),
                     }
                 }
             }
@@ -1008,16 +1031,20 @@ impl App {
         if let Some(rect) = self.pending_crop.take() {
             if self.view == View::Gallery {
                 if let Some(path) = self.loaded.as_ref().map(|l| l.path.clone()) {
-                    let quality = self.config.jpeg_quality;
-                    match crop_image_file(&path, rect, quality) {
-                        Ok(()) => {
-                            self.thumbs.invalidate(&path);
-                            self.prefetcher.invalidate(&path);
-                            self.gallery.rescan();
-                            self.set_status(K::StatusCropped);
-                            self.load_current(cc);
+                    if crate::raw::is_raw_path(&path) {
+                        self.set_status(K::StatusRawNoInplace);
+                    } else {
+                        let quality = self.config.jpeg_quality;
+                        match crop_image_file(&path, rect, quality) {
+                            Ok(()) => {
+                                self.thumbs.invalidate(&path);
+                                self.prefetcher.invalidate(&path);
+                                self.gallery.rescan();
+                                self.set_status(K::StatusCropped);
+                                self.load_current(cc);
+                            }
+                            Err(e) => self.set_status_err(K::StatusCropFailed, &e),
                         }
-                        Err(e) => self.set_status_err(K::StatusCropFailed, &e),
                     }
                 }
             }
@@ -1160,6 +1187,10 @@ impl App {
     /// 保存图片（原地覆盖）
     fn save_image(&mut self, cc: &Context) {
         if let Some(path) = self.loaded.as_ref().map(|l| l.path.clone()) {
+            if crate::raw::is_raw_path(&path) {
+                self.set_status(K::StatusRawNoInplace);
+                return;
+            }
             let quality = self.config.jpeg_quality;
             match save_image_file(&path, &path, quality) {
                 Ok(()) => {
@@ -1191,7 +1222,12 @@ impl App {
                 .save_file()
             {
                 let quality = self.config.jpeg_quality;
-                match save_image_file(&path, &save_path, quality) {
+                let result = if crate::raw::is_raw_path(&path) {
+                    save_raw_export(&path, &save_path, quality, self.config.scale_filter)
+                } else {
+                    save_image_file(&path, &save_path, quality)
+                };
+                match result {
                     Ok(()) => {
                         let saved = save_path.display().to_string();
                         self.set_status_args(K::StatusSavedAs, &[("path", &saved)]);
@@ -3987,7 +4023,12 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        self.retired_textures.flush();
+        // 所有退役纹理只在帧首（尚未绘制任何内容）且确认经过多次成功 queue.submit 后才 drop 句柄，
+        // 杜绝同帧 set/draw + free 及 surface 错误跳帧后 pending_writes 引用已销毁纹理。
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        self.retired_textures.begin_frame(self.frame_seq);
+        self.thumbs.flush_retired(self.frame_seq);
+        self.prefetcher.flush_retired(self.frame_seq);
         let now_time = ctx.input(|i| i.time);
         let native_fs = ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
 
@@ -4644,8 +4685,14 @@ fn resolve_initial_path(path: Option<&str>) -> (PathBuf, Option<PathBuf>) {
     (home, None)
 }
 
+const RAW_NO_INPLACE_ERR: &str =
+    "RAW 文件不支持原地编辑，请使用“另存为”导出为 PNG/JPEG/WebP";
+
 /// 旋转图片文件
 fn rotate_image_file(path: &Path, degrees: i32, jpeg_quality: u8) -> Result<(), String> {
+    if crate::raw::is_raw_path(path) {
+        return Err(RAW_NO_INPLACE_ERR.to_string());
+    }
     let reader = image::ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
@@ -4662,6 +4709,9 @@ fn rotate_image_file(path: &Path, degrees: i32, jpeg_quality: u8) -> Result<(), 
 
 /// 裁剪图片文件（rect 为像素坐标）
 fn crop_image_file(path: &Path, crop_rect: Rect, jpeg_quality: u8) -> Result<(), String> {
+    if crate::raw::is_raw_path(path) {
+        return Err(RAW_NO_INPLACE_ERR.to_string());
+    }
     let reader = image::ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
@@ -4684,6 +4734,9 @@ fn resize_image_file(
     filter: crate::config::ScaleFilter,
     jpeg_quality: u8,
 ) -> Result<(), String> {
+    if crate::raw::is_raw_path(path) {
+        return Err(RAW_NO_INPLACE_ERR.to_string());
+    }
     let reader = image::ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
@@ -4696,12 +4749,34 @@ fn resize_image_file(
 
 /// 保存图片文件（原地覆盖或另存为）
 fn save_image_file(src: &Path, dest: &Path, jpeg_quality: u8) -> Result<(), String> {
+    if crate::raw::is_raw_path(src) {
+        return Err(RAW_NO_INPLACE_ERR.to_string());
+    }
+    if crate::raw::is_raw_path(dest) {
+        return Err("不能将图片保存为 RAW 格式，请另存为 PNG/JPEG/WebP".to_string());
+    }
     let reader = image::ImageReader::open(src)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
     let img = reader.decode().map_err(|e| e.to_string())?;
     save_dynamic_image(&img, dest, jpeg_quality)
+}
+
+/// 将 RAW 文件解码后导出为普通格式（PNG/JPEG/WebP）
+fn save_raw_export(
+    src: &Path,
+    dest: &Path,
+    jpeg_quality: u8,
+    filter: crate::config::ScaleFilter,
+) -> Result<(), String> {
+    if crate::raw::is_raw_path(dest) {
+        return Err("不能将图片保存为 RAW 格式，请另存为 PNG/JPEG/WebP".to_string());
+    }
+    let (w, h, _, _, rgba) = crate::raw::decode_for_display(src, filter, None)?;
+    let img = image::RgbaImage::from_raw(w, h, rgba)
+        .ok_or_else(|| "RAW 解码结果尺寸不匹配".to_string())?;
+    save_dynamic_image(&image::DynamicImage::ImageRgba8(img), dest, jpeg_quality)
 }
 
 fn is_jpeg_path(path: &Path) -> bool {
@@ -4722,6 +4797,9 @@ fn save_dynamic_image(
     path: &Path,
     jpeg_quality: u8,
 ) -> Result<(), String> {
+    if crate::raw::is_raw_path(path) {
+        return Err("RAW 格式不支持写入，请另存为 PNG/JPEG/WebP".to_string());
+    }
     if is_jpeg_path(path) {
         let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
         let rgb = img.to_rgb8();

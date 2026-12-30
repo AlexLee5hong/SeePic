@@ -31,13 +31,15 @@
 
 ## 支持的格式
 
-`jpg`、`jpeg`、`jpe`、`jfif`、`png`、`apng`、`gif`、`bmp`、`dib`、`webp`、`tif`、`tiff`、`ico`、`hdr`、`avif`、`qoi`、`tga`、`pnm`、`pbm`、`pgm`、`ppm`、`exr`、`ff`。扩展名匹配不区分大小写。
+`jpg`、`jpeg`、`jpe`、`jfif`、`png`、`apng`、`gif`、`bmp`、`dib`、`webp`、`tif`、`tiff`、`ico`、`hdr`。扩展名匹配不区分大小写。
+
+同时支持各大相机厂商的 RAW 格式（基于 LibRaw 解码）：`cr2`、`cr3`、`crw`（佳能 Canon）、`nef`、`nrw`（尼康 Nikon）、`arw`、`srf`、`sr2`（索尼 Sony）、`raf`（富士 Fujifilm，含 X-Trans）、`orf`（奥林巴斯 Olympus / OM System）、`rw2`（松下 Panasonic）、`pef`（宾得 Pentax）、`srw`（三星 Samsung）、`rwl`（徕卡 Leica）、`dng`（Adobe / 理光 / 徕卡等通用 RAW）、`3fr`、`fff`（哈苏 Hasselblad）、`iiq`（飞思 Phase One）、`x3f`（适马 Sigma）、`mrw`（美能达 Minolta）、`erf`（爱普生 Epson）、`mef`（玛米亚 Mamiya）、`mos`（利图 Leaf）、`dcr`、`kdc`、`k25`（柯达 Kodak）。图片墙缩略图直接读取相机内嵌 JPEG 预览，单图视图执行完整 RAW 去马赛克与白平衡处理。RAW 文件不支持原地旋转/裁剪/缩放/覆盖保存，可通过“另存为”导出为 PNG/JPEG/WebP。
 
 ## 构建与运行
 
 需要带 Cargo 的 Rust 工具链（edition 2021）。
 
-Windows 构建会由 `build.rs` 嵌入 exe 图标：`windows-gnu` 使用 `windres`（MSYS2/MinGW），`windows-msvc` 使用 `rc.exe`（Windows SDK），需在 `PATH`（或 `WINDRES` / `RC` 环境变量）中可用；其它平台跳过资源步骤，窗口图标仍会在运行时设置。
+Windows 构建会由 `build.rs` 嵌入 exe 图标：`windows-gnu` 使用 `windres`（MSYS2/MinGW），`windows-msvc` 使用 `rc.exe`（Windows SDK），需在 `PATH`（或 `WINDRES` / `RC` 环境变量）中可用。同时 `build.rs` 会通过 `cc` 编译 `third_party/libraw` 中内置的 LibRaw C++ 库，因此还需 C++ 编译器（`windows-gnu` 下为 `g++`，`windows-msvc` 下为 `cl.exe`）。LibRaw 采用 LGPL-2.1 或 CDDL-1.0 双许可（见 `third_party/libraw/LICENSE.LGPL` 与 `LICENSE.CDDL`）。
 
 ```bash
 cargo build --release
@@ -196,7 +198,7 @@ target\release\seepic.exe "C:\path\to\photos"
 
 ```text
 src/main.rs      入口、命令行参数、嵌入字体、运行时窗口图标
-build.rs         Windows 图标资源嵌入（windres / rc.exe）
+build.rs          LibRaw 编译（cc）与 Windows 图标资源嵌入（windres / rc.exe）
 src/app.rs       主界面、输入处理、编辑、各类面板、首选项集成
 src/settings.rs  qimgv 风格首选项窗口（标签页、草稿编辑、快捷键录入）
 src/i18n.rs      多语言文案（zh-CN / en-US / de-DE / ru-RU）与系统语言检测
@@ -204,8 +206,10 @@ src/shortcuts.rs 可重绑定快捷键：解析、显示、匹配、冲突检测
 src/theme.rs     深色/浅色调色板、强调色与界面缩放
 src/gallery.rs   目录扫描、排序、相邻文件夹查找、随机播放顺序
 src/loader.rs    后台解码线程与纹理采样选项
-src/decode.rs    缩放解码 JPEG、EXIF 方向处理、缩放滤波器
+src/decode.rs    缩放解码 JPEG、EXIF 方向处理、缩放滤波器、RAW 入口转发
+src/raw.rs       相机 RAW 解码（LibRaw C ABI 封装）：主图去马赛克、内嵌预览缩略图、尺寸探测
 src/thumbs.rs    缩略图线程池、调度、硬盘缓存与 LRU 纹理缓存
+third_party/libraw/  内置 LibRaw 0.21.x 源码与 C ABI 桥接层（seepic_shim.cpp）
 src/sidebar.rs   多语言侧边目录树
 src/file_ops.rs  程序内文件/文件夹移动、同名冲突与跨磁盘回退
 src/config.rs    JSON 配置持久化、默认值、范围修正与旧配置兼容

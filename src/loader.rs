@@ -100,17 +100,38 @@ fn upload_decoded(cc: &Context, decoded: DecodedPixels, params: ImageLoadParams)
     }
 }
 
+/// `get_current_texture` 出错（导致本帧 `queue.submit` 被跳过）的次数。
+/// 由 `main.rs` 的 `on_surface_error` 回调递增；延迟释放队列据此确认 wgpu 的
+/// `pending_writes` 已真正随一次成功的 `queue.submit` 提交，而不是按墙上时间猜测。
+pub static SURFACE_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+struct RetiredTexture {
+    epoch: u64,
+    since: Instant,
+    bytes: usize,
+    texture: TextureHandle,
+}
+
 /// 退役纹理延迟释放队列。
 ///
-/// egui-wgpu 在 `paint_and_update_textures` 中先 `queue.write_texture`（进入 wgpu 内部
-/// `pending_writes`），在 `free_texture`（`texture.destroy()`）之后才调用 `queue.submit`。
-/// 如果某帧因 surface 错误提前返回跳过了 `queue.submit`，或者纹理上传后过快被销毁，
-/// `pending_writes` 里未提交的写入就会引用已销毁纹理，触发 wgpu 致命校验 panic。
-/// 让退役 `TextureHandle` 至少存活一小段时间（多个提交周期）后再真正 drop 即可避开该窗口，
-/// 同时用字节预算兜底防止极端大图长时间占用显存。
+/// egui-wgpu 0.29 在 `paint_and_update_textures` 中的顺序是：
+/// 1. `textures_delta.set` → `queue.write_texture`（写入 wgpu 的 `pending_writes`）；
+/// 2. 录制绘制命令 → `get_current_texture`（若返回 Err 则直接 return，本帧 `queue.submit` 被跳过，
+///    而 `pending_writes` 里的纹理写入和 `dst_textures` 引用会一直滞留到下一次 submit）；
+/// 3. `textures_delta.free` → `texture.destroy()`（在 `queue.submit` 之前调用）；
+/// 4. `queue.submit`（wgpu-core 会校验绘制命令引用的纹理和 `pending_writes.dst_textures`
+///    中所有纹理均未被销毁，否则在 release `panic = "abort"` 下直接退出进程）。
+///
+/// 因此释放 `TextureHandle` 必须同时满足两条规则：
+/// - 只在每帧开始、尚未绘制任何内容时 drop 句柄（避免“本帧已画它，又在提交前销毁它”）；
+/// - 入队后必须至少再经历若干次**确认无 surface 错误的 `queue.submit`** 才能 drop，
+///   确保之前因跳帧滞留在 `pending_writes` 里的上传已先行提交完成。
 pub struct TextureRetireQueue {
-    items: VecDeque<(Instant, usize, TextureHandle)>,
+    items: VecDeque<RetiredTexture>,
     bytes: usize,
+    submit_epoch: u64,
+    last_surface_errors: u64,
+    last_frame: u64,
 }
 
 impl Default for TextureRetireQueue {
@@ -120,41 +141,71 @@ impl Default for TextureRetireQueue {
 }
 
 impl TextureRetireQueue {
-    /// 至少保留 120ms（覆盖正常多帧提交周期）
-    const MIN_AGE: Duration = Duration::from_millis(120);
-    /// 超预算时也至少保留 50ms
-    const MIN_AGE_UNDER_PRESSURE: Duration = Duration::from_millis(50);
-    const MAX_BYTES: usize = 256 * 1024 * 1024;
+    /// 至少再经历 2 次无 surface 错误的提交周期后才释放句柄
+    const MIN_CLEAN_SUBMITS: u64 = 2;
+    const MIN_AGE: Duration = Duration::from_millis(60);
+    const MIN_AGE_UNDER_PRESSURE: Duration = Duration::from_millis(40);
+    const MAX_BYTES: usize = 512 * 1024 * 1024;
 
     pub fn new() -> Self {
         Self {
             items: VecDeque::new(),
             bytes: 0,
+            submit_epoch: 0,
+            last_surface_errors: SURFACE_ERRORS.load(Ordering::Relaxed),
+            last_frame: 0,
         }
     }
 
-    pub fn push(&mut self, texture: TextureHandle, width: u32, height: u32) {
-        let bytes = (width as usize).saturating_mul(height as usize).saturating_mul(4);
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.items.push_back((Instant::now(), bytes, texture));
-        self.flush();
-    }
+    /// 在每帧 `App::update` 的最开始调用（同一帧重复调用是幂等的）。
+    /// 只有这里会真正 drop 队列中的 `TextureHandle`。
+    pub fn begin_frame(&mut self, frame_seq: u64) {
+        if self.last_frame == frame_seq {
+            return;
+        }
+        self.last_frame = frame_seq;
 
-    pub fn flush(&mut self) {
+        let errors = SURFACE_ERRORS.load(Ordering::Relaxed);
+        if errors == self.last_surface_errors {
+            // 自上次帧首以来没有发生 surface 错误，上一帧的 queue.submit 已正常执行，
+            // 之前积压在 pending_writes 中的纹理写入已随其一起提交。
+            self.submit_epoch = self.submit_epoch.saturating_add(1);
+        }
+        self.last_surface_errors = errors;
+
         let now = Instant::now();
-        while let Some(front) = self.items.front() {
-            let age = now.duration_since(front.0);
-            let expired = age >= Self::MIN_AGE
-                || (self.bytes > Self::MAX_BYTES && age >= Self::MIN_AGE_UNDER_PRESSURE);
-            if !expired {
-                break;
-            }
-            let Some((_, bytes, tex)) = self.items.pop_front() else {
+        loop {
+            let Some(front) = self.items.front() else {
                 break;
             };
-            self.bytes = self.bytes.saturating_sub(bytes);
-            drop(tex);
+            let min_age = if self.bytes > Self::MAX_BYTES {
+                Self::MIN_AGE_UNDER_PRESSURE
+            } else {
+                Self::MIN_AGE
+            };
+            let ready = self.submit_epoch >= front.epoch.saturating_add(Self::MIN_CLEAN_SUBMITS)
+                && now.duration_since(front.since) >= min_age;
+            if !ready {
+                break;
+            }
+            let Some(item) = self.items.pop_front() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(item.bytes);
+            drop(item.texture);
         }
+    }
+
+    /// 将淘汰/替换下来的纹理放入延迟释放队列。只入队，绝不在当前位置 drop 句柄。
+    pub fn push(&mut self, texture: TextureHandle) {
+        let bytes = texture.byte_size();
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.items.push_back(RetiredTexture {
+            epoch: self.submit_epoch,
+            since: Instant::now(),
+            bytes,
+            texture,
+        });
     }
 }
 
@@ -163,6 +214,8 @@ pub struct LoadRequest {
     pub path: PathBuf,
     pub cc: Context,
     pub params: ImageLoadParams,
+    /// 用于取消正在进行的旧 RAW 解码
+    pub cancel: crate::raw::CancelToken,
 }
 
 enum LoadEvent {
@@ -178,6 +231,8 @@ pub struct ImageLoader {
     wanted: Option<(PathBuf, ImageLoadParams)>,
     /// 最近一次请求是否失败
     last_failed: bool,
+    /// 正在执行/排队的最近一次请求的取消令牌；新请求到达时取消它
+    current_cancel: Option<crate::raw::CancelToken>,
 }
 
 impl ImageLoader {
@@ -191,7 +246,16 @@ impl ImageLoader {
                 while let Ok(newer) = req_rx.try_recv() {
                     req = newer;
                 }
-                let result = decode_image(&req.path, req.params.scale_filter);
+                // 解码器遇到畸形文件可能 panic：拦截为加载失败，避免后台线程静默退出导致一直转圈
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    decode_image(&req.path, req.params.scale_filter, Some(&req.cancel))
+                }))
+                .unwrap_or_else(|_| Err("图片解码器内部异常".to_string()));
+                // 过期/被取消的请求不再回传结果或错误（避免旧错误误判为最新请求失败）
+                if req.cancel.is_cancelled() {
+                    next = req_rx.recv();
+                    continue;
+                }
                 let event = match result {
                     Ok(decoded) => LoadEvent::Done(decoded),
                     Err(e) => LoadEvent::Err(req.path, e),
@@ -209,17 +273,24 @@ impl ImageLoader {
             rx: ev_rx,
             wanted: None,
             last_failed: false,
+            current_cancel: None,
         }
     }
 
-    /// 请求加载某路径（会丢弃之前的未完成请求）
+    /// 请求加载某路径（会取消并丢弃之前的未完成请求）
     pub fn request(&mut self, path: PathBuf, cc: Context, params: ImageLoadParams) {
+        if let Some(prev) = self.current_cancel.take() {
+            prev.cancel();
+        }
+        let cancel = crate::raw::CancelToken::new();
         let req = LoadRequest {
             path: path.clone(),
             cc,
             params,
+            cancel: cancel.clone(),
         };
         let _ = self.tx.send(req);
+        self.current_cancel = Some(cancel);
         self.wanted = Some((path, params));
         self.last_failed = false;
     }
@@ -325,19 +396,21 @@ impl ImagePrefetcher {
                     continue;
                 }
                 let cc = req.cc.clone();
-                let result = decode_image(&req.path, req.params.scale_filter);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    decode_image(&req.path, req.params.scale_filter, None)
+                }));
                 // 解码期间若缓存被清空（切换目录/文件被修改），直接丢弃过期像素（不创建纹理）
                 if req.generation != worker_generation.load(Ordering::Relaxed) {
                     next = req_rx.recv();
                     continue;
                 }
                 let event = match result {
-                    Ok(decoded) => PrefetchEvent::Done {
+                    Ok(Ok(decoded)) => PrefetchEvent::Done {
                         generation: req.generation,
                         params: req.params,
                         decoded,
                     },
-                    Err(_) => PrefetchEvent::Err {
+                    _ => PrefetchEvent::Err {
                         generation: req.generation,
                         path: req.path,
                     },
@@ -396,10 +469,14 @@ impl ImagePrefetcher {
         Some(entry.loaded)
     }
 
+    /// 在帧首统一释放延迟队列中的预加载纹理（句柄 drop 只在绘制前发生）
+    pub fn flush_retired(&mut self, frame_seq: u64) {
+        self.retired.begin_frame(frame_seq);
+    }
+
     /// 轮询后台预加载结果，在 UI 线程为仍有效的结果创建纹理并写入 LRU 缓存。
     /// 必须先完成旧条目淘汰、再上传新纹理，避免“本帧刚 load_texture 又在本帧被淘汰”导致 set/free 同帧。
     pub fn poll(&mut self, cc: &Context, params: ImageLoadParams, current_loaded: Option<&Path>) {
-        self.retired.flush();
         let mut incoming: Vec<(DecodedPixels, ImageLoadParams)> = Vec::new();
         while let Ok(event) = self.rx.try_recv() {
             match event {
@@ -449,11 +526,7 @@ impl ImagePrefetcher {
             };
             if let Some(entry) = self.cache.remove(&oldest) {
                 self.cache_bytes = self.cache_bytes.saturating_sub(entry.bytes);
-                self.retired.push(
-                    entry.loaded.texture,
-                    entry.loaded.width,
-                    entry.loaded.height,
-                );
+                self.retired.push(entry.loaded.texture);
             }
         }
 
@@ -488,17 +561,15 @@ impl ImagePrefetcher {
         self.order.clear();
         self.cache_bytes = 0;
         for entry in old_entries {
-            self.retired
-                .push(entry.loaded.texture, entry.loaded.width, entry.loaded.height);
+            self.retired.push(entry.loaded.texture);
         }
     }
 
-    /// 清空缓存并让进行中的旧预加载结果失效
+    /// 清空缓存并让进行中的旧预加载结果失效（退役句柄由帧首统一释放）
     pub fn clear(&mut self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.drain_cache_to_retired();
         self.failed.clear();
-        self.retired.flush();
     }
 
     /// 路径对应的文件发生变化后调用：整体清空，避免旧图/旧参数被复用
@@ -541,20 +612,21 @@ pub fn rgba_bytes_to_color_image(width: u32, height: u32, raw: Vec<u8>) -> (Colo
 fn decode_image(
     path: &Path,
     scale_filter: ScaleFilter,
+    cancel: Option<&crate::raw::CancelToken>,
 ) -> Result<DecodedPixels, String> {
     // 1. 先尝试提取 EXIF（失败不影响显示）
     let exif = extract_exif(path);
 
-    // 2. 方向（EXIF Orientation，默认 1）
+    // 2. 方向（EXIF Orientation，默认 1；RAW 由 LibRaw 自行处理方向）
     let orient: u32 = exif
         .as_ref()
         .and_then(|info| info.entries.iter().find(|(k, _)| k == "Orientation"))
         .and_then(|(_, v)| v.parse().ok())
         .unwrap_or(1);
 
-    // 3. 低内存解码（JPEG 走缩放解码，超大图按显示上限与设置的滤波器缩放）
+    // 3. 低内存解码（JPEG 走缩放解码，超大图按显示上限与设置的滤波器缩放，RAW 走 LibRaw）
     let (w, h, ow, oh, pixels) =
-        crate::decode::decode_for_display(path, orient, scale_filter)?;
+        crate::decode::decode_for_display_cancellable(path, orient, scale_filter, cancel)?;
 
     Ok(DecodedPixels {
         path: path.to_path_buf(),
@@ -569,6 +641,20 @@ fn decode_image(
 
 /// 提取 EXIF 关键信息
 fn extract_exif(path: &Path) -> Option<ExifInfo> {
+    let entries = exif_entries_from_container(path).or_else(|| {
+        // CR3/部分 RAF 等容器 kamadak-exif 无法读取时，回退到 LibRaw 元数据
+        crate::raw::is_raw_path(path)
+            .then(|| crate::raw::raw_exif_entries(path))
+            .flatten()
+    })?;
+    if entries.is_empty() {
+        None
+    } else {
+        Some(ExifInfo { entries })
+    }
+}
+
+fn exif_entries_from_container(path: &Path) -> Option<Vec<(String, String)>> {
     let file = std::fs::File::open(path).ok()?;
     let mut buf = std::io::BufReader::new(file);
     let exif_reader = exif::Reader::new();
@@ -589,11 +675,7 @@ fn extract_exif(path: &Path) -> Option<ExifInfo> {
     }
     // 限制条目数量，避免面板过长
     entries.truncate(60);
-    if entries.is_empty() {
-        None
-    } else {
-        Some(ExifInfo { entries })
-    }
+    Some(entries)
 }
 
 #[cfg(test)]
